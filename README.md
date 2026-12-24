@@ -1,0 +1,26 @@
+# KeyBridge
+
+KeyBridge 是一个使用 Rust 与 Tauri 构建的跨平台键盘和鼠标重映射项目，目标平台为 macOS、Windows 和 Linux。
+
+## 项目状态
+
+项目正处于早期开发阶段。平台输入拦截、设备级滚轮区分、睡眠唤醒恢复和游戏退避能力尚未完成实机验证。请勿将架构目标视为已实现或已保证的功能。
+
+## 文档
+
+- [产品需求](docs/01-requirements.md)
+- [当前架构方案](docs/04-architecture-proposal-codex-v1.md)
+
+## 开发
+
+安装 Rust stable 后，在仓库根目录运行：
+
+```sh
+cargo test --workspace
+```
+
+更详细的仓库开发和提交要求见 [AGENTS.md](AGENTS.md)。
+
+## 许可
+
+当前初始许可选择为 MIT，见 [LICENSE](LICENSE)。

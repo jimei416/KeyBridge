@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+**/target/
+
+# Tauri and frontend output
+node_modules/
+dist/
+.tauri/
+
+# Local environment and generated files
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
+
+# Editor and OS state
+.idea/
+.vscode/
+*.swp
+*.swo
