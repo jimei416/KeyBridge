@@ -90,24 +90,18 @@ IPC 采用 Windows Named Pipe、macOS/Linux Unix Domain Socket。服务端校验
 
 建议使用 TOML，根节点带 `schema_version` 和 `profile`。物理键码与逻辑动作分开保存，配置中使用 `Primary`、`Secondary` 这类语义修饰键。Windows 和 Linux 将 `Primary` 编译为 Ctrl，macOS 编译为 Command。设备规则优先使用稳定设备标识，路径或临时句柄只用于当前会话。
 
-示意结构如下，具体字段需要通过 schema 版本冻结。
+当前 Rust 配置 crate 已冻结 schema v1 的最小键盘规则格式。按键值为 USB HID Keyboard/Keypad Usage ID，使用十进制整数。v1 只实现单键映射和 Tap-Hold，应用、设备、layer、chord、文本与命令动作尚未进入解析器。
 
 ```toml
 schema_version = 1
 profile = "default"
 
-[aliases.browser]
-macos = ["com.example.Browser"]
-windows = ["browser.exe"]
-linux = ["browser"]
-
 [[rules]]
-id = "caps-dual-role"
-app = "global"
-input = { key = "CapsLock" }
-action = { tap = "Escape", hold = { layer = "navigation" } }
-tap_hold_timeout_ms = 180
+from = 57
+action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_other_key = true }
 ```
+
+`type = "key"` 要求 `to`；`type = "tap_hold"` 要求 `tap`、`hold` 和大于零的 `timeout_ms`。`hold_on_other_key` 默认为 `true`。profile、规则列表与 1 到 255 的键码会在完整解析后校验，重复来源、无效映射和不支持的 schema 版本都会拒绝整份配置。
 
 建议规则优先级从高到低为：设备 + 应用、应用、设备、全局。若同级规则冲突，校验直接报错，不用不透明的“最后一条覆盖前一条”。逻辑应用 alias 的平台匹配列表可以包含多个标识，并能在 GUI 中从正在运行的应用列表选择。
 
@@ -115,8 +109,8 @@ tap_hold_timeout_ms = 180
 
 ```text
 文件变化通知
-    ↓
-读取完整文件并校验 schema
+    ↓ 注册父目录原生 watcher
+显式读取初始文件并校验 schema
     ↓
 语法检查 + 语义检查 + 规则预编译
     ↓ 成功                       ↓ 失败
@@ -124,6 +118,8 @@ tap_hold_timeout_ms = 180
     ↓
 释放旧快照关联的未完成状态并按迁移策略切换
 ```
+
+现有配置 crate 已实现初始读取、父目录原生通知、原子 rename 保存、80 ms 静默合并、有限重试和 `ArcSwap` 快照替换。文件监听注册失败会使 watcher 启动失败，不会伪报配置健康。当前还没有 daemon 将新快照应用到运行中的 macOS/Windows hook，也没有在该切换过程中释放旧引擎输出；因此配置热重载的文件层已实现，运行时无缝切换仍待服务入口接入。
 
 使用操作系统文件变化通知作为主路径，启动和唤醒后重新读取一次。外部同步工具可能先写临时文件再 rename，监听器应对短暂不完整写入做有限重试。配置错误不会清空现有规则，也不会关闭键鼠设备。
 
