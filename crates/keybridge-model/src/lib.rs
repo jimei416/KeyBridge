@@ -9,10 +9,12 @@
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DeviceId(pub u64);
 
-/// A normalized key code understood by the shared engine.
+/// A USB HID keyboard usage ID understood by the shared engine.
 ///
-/// Platform backends are responsible for translating native key codes into
-/// this namespace. The numeric value is deliberately opaque at this stage.
+/// Platform backends translate native key codes to and from the keyboard
+/// usage page (0x07). Persisted configuration and mapping rules must use this
+/// platform-independent namespace, never a macOS virtual keycode or Windows
+/// virtual-key value directly.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct KeyCode(pub u16);
 

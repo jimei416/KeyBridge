@@ -24,6 +24,11 @@ pub enum EngineStateError {
     MissingOutputReference(KeyCode),
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReleaseResult {
+    pub outputs: Vec<OutputKeyEvent>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginalDisposition {
     Forward,
@@ -87,6 +92,55 @@ impl Engine {
             PressState::Down => self.process_key_down(physical_key),
             PressState::Up => self.process_key_up(physical_key),
         }
+    }
+
+    /// Releases every output held on behalf of a physical device.
+    ///
+    /// Output key-up events are emitted only when the released device was the
+    /// final holder. This is used when a keyboard is removed or a session is
+    /// reset, while another device may still be holding the same mapped key.
+    pub fn release_device(&mut self, device: DeviceId) -> ReleaseResult {
+        let physical_keys: Vec<_> = self
+            .active_mappings
+            .keys()
+            .copied()
+            .filter(|physical_key| physical_key.device == device)
+            .collect();
+        let mut outputs = Vec::new();
+
+        for physical_key in physical_keys {
+            if let Some(output_key) = self.active_mappings.remove(&physical_key) {
+                let Some(holder_count) = self.output_holders.get_mut(&output_key) else {
+                    continue;
+                };
+                *holder_count -= 1;
+                if *holder_count == 0 {
+                    self.output_holders.remove(&output_key);
+                    outputs.push(OutputKeyEvent {
+                        key: output_key,
+                        state: PressState::Up,
+                    });
+                }
+            }
+        }
+
+        ReleaseResult { outputs }
+    }
+
+    /// Releases all currently held mapped outputs and clears device state.
+    pub fn release_all(&mut self) -> ReleaseResult {
+        let outputs = self
+            .output_holders
+            .keys()
+            .copied()
+            .map(|key| OutputKeyEvent {
+                key,
+                state: PressState::Up,
+            })
+            .collect();
+        self.active_mappings.clear();
+        self.output_holders.clear();
+        ReleaseResult { outputs }
     }
 
     fn process_key_down(
@@ -305,6 +359,67 @@ mod tests {
 
         assert_eq!(result.original, OriginalDisposition::Forward);
         assert_eq!(result.output, None);
+    }
+
+    #[test]
+    fn release_device_clears_only_that_devices_holds() {
+        let mut engine = engine();
+        engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down))
+            .expect("first key-down should succeed");
+        engine
+            .process(event(DEVICE_TWO, KEY_A, PressState::Down))
+            .expect("second key-down should succeed");
+
+        let first_release = engine.release_device(DEVICE_ONE);
+        let second_release = engine.release_device(DEVICE_TWO);
+
+        assert!(first_release.outputs.is_empty());
+        assert_eq!(
+            second_release.outputs,
+            vec![OutputKeyEvent {
+                key: KEY_B,
+                state: PressState::Up
+            }]
+        );
+    }
+
+    #[test]
+    fn release_all_emits_each_held_output_once_and_resets_state() {
+        let mut engine = Engine::new([
+            KeyMapping {
+                from: KEY_A,
+                to: KEY_B,
+            },
+            KeyMapping {
+                from: KEY_C,
+                to: KeyCode(7),
+            },
+        ])
+        .expect("test mappings should be valid");
+        engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down))
+            .expect("first key-down should succeed");
+        engine
+            .process(event(DEVICE_ONE, KEY_C, PressState::Down))
+            .expect("second key-down should succeed");
+        engine
+            .process(event(DEVICE_TWO, KEY_A, PressState::Down))
+            .expect("shared key-down should succeed");
+
+        let released = engine.release_all();
+        let next_up = engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Up))
+            .expect("post-reset key-up should be forwarded");
+
+        assert_eq!(released.outputs.len(), 2);
+        assert!(
+            released
+                .outputs
+                .iter()
+                .all(|event| event.state == PressState::Up)
+        );
+        assert_eq!(next_up.original, OriginalDisposition::Forward);
     }
 
     #[test]
