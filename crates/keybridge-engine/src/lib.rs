@@ -14,7 +14,6 @@ pub struct KeyMapping {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TapHoldMapping {
-    pub from: KeyCode,
     pub tap: KeyCode,
     pub hold: KeyCode,
     /// Duration after key-down before the hold action is selected.
@@ -147,6 +146,21 @@ impl Engine {
     /// Resolves all Tap-Hold entries whose deadline has passed.
     pub fn tick(&mut self, timestamp_ns: u64) -> Result<ProcessResult, EngineStateError> {
         self.expire_until(timestamp_ns)
+    }
+
+    /// Returns whether this engine contains rules that require a timer source.
+    pub fn requires_timed_actions(&self) -> bool {
+        self.mappings
+            .values()
+            .any(|action| matches!(action, MappingAction::TapHold(_)))
+    }
+
+    /// Returns the earliest pending Tap-Hold deadline, if one is active.
+    pub fn next_deadline_ns(&self) -> Option<u64> {
+        self.pending_tap_holds
+            .values()
+            .map(|pending| pending.deadline_ns)
+            .min()
     }
 
     /// Releases every output held on behalf of a physical device.
@@ -418,7 +432,6 @@ mod tests {
         Engine::from_rules([KeyRule {
             from: KEY_A,
             action: MappingAction::TapHold(TapHoldMapping {
-                from: KEY_A,
                 tap: KEY_B,
                 hold: KEY_C,
                 timeout_ns: 100,
@@ -531,6 +544,38 @@ mod tests {
 
         assert_eq!(result.original, OriginalDisposition::Forward);
         assert!(result.outputs.is_empty());
+    }
+
+    #[test]
+    fn timer_deadline_exists_only_while_a_tap_hold_is_pending() {
+        let mut engine = tap_hold_engine(false);
+        assert!(engine.requires_timed_actions());
+        assert_eq!(engine.next_deadline_ns(), None);
+
+        engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 50))
+            .expect("tap-hold down should succeed");
+        assert_eq!(engine.next_deadline_ns(), Some(150));
+
+        engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Up, 60))
+            .expect("tap-hold up should succeed");
+        assert_eq!(engine.next_deadline_ns(), None);
+    }
+
+    #[test]
+    fn timer_deadline_advances_to_next_pending_device() {
+        let mut engine = tap_hold_engine(false);
+        engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 0))
+            .expect("first tap-hold down should succeed");
+        engine
+            .process(event(DEVICE_TWO, KEY_A, PressState::Down, 20))
+            .expect("second tap-hold down should succeed");
+        assert_eq!(engine.next_deadline_ns(), Some(100));
+
+        engine.tick(100).expect("first timer should resolve");
+        assert_eq!(engine.next_deadline_ns(), Some(120));
     }
 
     #[test]
@@ -698,7 +743,6 @@ mod tests {
             Engine::from_rules([KeyRule {
                 from: KEY_A,
                 action: MappingAction::TapHold(TapHoldMapping {
-                    from: KEY_A,
                     tap: KEY_B,
                     hold: KEY_C,
                     timeout_ns: 0,
