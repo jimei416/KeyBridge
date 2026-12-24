@@ -30,6 +30,13 @@ pub struct CompiledConfig {
     pub engine: Engine,
 }
 
+impl CompiledConfig {
+    /// Creates a fresh runtime engine from this validated rule set.
+    pub fn new_engine(&self) -> Engine {
+        self.engine.clone()
+    }
+}
+
 /// Publishes complete, already-validated configuration snapshots.
 ///
 /// Readers only clone an [`Arc`] and never wait for parsing, file I/O, or a
@@ -178,13 +185,10 @@ fn run_config_watcher(
             return;
         }
     };
-    let profile = initial.profile.clone();
     let store = Arc::new(ConfigStore::new(initial));
     if ready.send(Ok(Arc::clone(&store))).is_err() {
         return;
     }
-    let _ = statuses.send(WatchStatus::Reloaded { profile });
-
     while let Ok(message) = messages.recv() {
         let WatchMessage::Change(result) = message else {
             break;
@@ -295,7 +299,6 @@ pub enum ConfigError {
     Parse(String),
     UnsupportedSchemaVersion(u32),
     EmptyProfile,
-    EmptyRules,
     InvalidKeyCode { field: &'static str, value: u16 },
     ZeroTimeout { from: u16 },
     TimeoutOverflow { from: u16 },
@@ -310,7 +313,6 @@ impl std::fmt::Display for ConfigError {
                 write!(formatter, "unsupported schema version {version}")
             }
             Self::EmptyProfile => formatter.write_str("profile name must not be empty"),
-            Self::EmptyRules => formatter.write_str("at least one mapping rule is required"),
             Self::InvalidKeyCode { field, value } => {
                 write!(formatter, "invalid HID key code {value} in {field}")
             }
@@ -332,20 +334,23 @@ impl std::fmt::Display for ConfigError {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigDocument {
     pub schema_version: u32,
     pub profile: String,
+    #[serde(default)]
     pub rules: Vec<RuleDocument>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RuleDocument {
     pub from: u16,
     pub action: ActionDocument,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionDocument {
     Key {
         to: u16,
@@ -375,10 +380,6 @@ impl ConfigDocument {
         if self.profile.trim().is_empty() {
             return Err(ConfigError::EmptyProfile);
         }
-        if self.rules.is_empty() {
-            return Err(ConfigError::EmptyRules);
-        }
-
         let mut rules = Vec::with_capacity(self.rules.len());
         for rule in self.rules {
             let from = valid_key_code("from", rule.from)?;
@@ -422,10 +423,17 @@ pub fn compile_toml(toml_source: &str) -> Result<CompiledConfig, ConfigError> {
 }
 
 fn valid_key_code(field: &'static str, value: u16) -> Result<KeyCode, ConfigError> {
-    if value == 0 || value > 0xff {
+    if !is_supported_v1_key_code(value) {
         return Err(ConfigError::InvalidKeyCode { field, value });
     }
     Ok(KeyCode(value))
+}
+
+fn is_supported_v1_key_code(value: u16) -> bool {
+    matches!(
+        value,
+        0x04..=0x31 | 0x33..=0x45 | 0x4a..=0x4b | 0x4d..=0x63 | 0xe0..=0xe7
+    )
 }
 
 /// Convenience constructor for callers generating a document programmatically.
@@ -466,6 +474,25 @@ mod tests {
             })
             .expect("engine should process compiled rule");
         assert!(matches!(result.outputs[0].key, keybridge_model::KeyCode(5)));
+    }
+
+    #[test]
+    fn empty_rule_list_is_a_valid_passthrough_configuration() {
+        let mut config = compile_toml("schema_version = 1\nprofile = \"passthrough\"\n")
+            .expect("empty config should compile");
+        let result = config
+            .engine
+            .process(InputEvent {
+                device: DeviceId(1),
+                input: InputCode::Key(KeyCode(4)),
+                state: PressState::Down,
+                timestamp_ns: 0,
+            })
+            .expect("passthrough engine should process input");
+        assert_eq!(
+            result.original,
+            keybridge_engine::OriginalDisposition::Forward
+        );
     }
 
     #[test]
@@ -518,6 +545,15 @@ mod tests {
             })
         ));
 
+        let unsupported_key = basic_config("{ type = \"key\", to = 70 }");
+        assert!(matches!(
+            compile_toml(&unsupported_key),
+            Err(ConfigError::InvalidKeyCode {
+                field: "to",
+                value: 70
+            })
+        ));
+
         let invalid_timeout =
             basic_config("{ type = \"tap_hold\", tap = 41, hold = 224, timeout_ms = 0 }");
         assert!(matches!(
@@ -532,6 +568,12 @@ mod tests {
             ConfigDocument::parse("schema_version = ["),
             Err(ConfigError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn misspelled_schema_fields_are_rejected() {
+        let source = "schema_version = 1\nprofile = \"default\"\n\n[[rules]]\nfrom = 4\naction = { type = \"key\", too = 5 }\n";
+        assert!(matches!(compile_toml(source), Err(ConfigError::Parse(_))));
     }
 
     #[test]
@@ -600,11 +642,6 @@ mod tests {
         let watcher = super::ConfigFileWatcher::start(&path).expect("watcher should start");
         let store = watcher.store();
         let initial = store.snapshot();
-        assert!(matches!(
-            watcher.recv_status_timeout(Duration::from_secs(2)),
-            Ok(super::WatchStatus::Reloaded { .. })
-        ));
-
         fs::write(&path, "schema_version = [").expect("write invalid config");
         let deadline = Instant::now() + Duration::from_secs(5);
         let rejected = loop {
