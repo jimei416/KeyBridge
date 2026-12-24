@@ -1,0 +1,597 @@
+//! Windows keyboard backend using a low-level user-mode hook and SendInput.
+//!
+//! The hook callback performs the Keep/Drop decision synchronously. The first
+//! implementation intentionally handles the keyboard path only. Mouse Raw
+//! Input and mouse hook support will be added after the keyboard lifecycle is
+//! validated on real Windows hardware.
+
+#![deny(unsafe_code)]
+
+#[cfg(not(target_os = "windows"))]
+use keybridge_engine::Engine;
+use keybridge_model::KeyCode;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WindowsBackendError {
+    UnsupportedPlatform,
+    HookUnavailable,
+    MessageLoopFailed,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod platform {
+    use std::{
+        cell::RefCell,
+        mem::size_of,
+        ptr::null_mut,
+        sync::mpsc,
+        thread::{self, JoinHandle},
+        time::Instant,
+    };
+
+    use keybridge_engine::{Engine, OriginalDisposition};
+    use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, PressState};
+    use windows_sys::Win32::{
+        Foundation::{LPARAM, LRESULT, WPARAM},
+        UI::{
+            Input::KeyboardAndMouse::{
+                INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+                KEYEVENTF_SCANCODE, SendInput,
+            },
+            WindowsAndMessaging::{
+                CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
+                LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW, PostQuitMessage,
+                PostThreadMessageW, SetTimer, SetWindowsHookExW, TranslateMessage,
+                UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+                WM_SYSKEYUP, WM_TIMER,
+            },
+        },
+    };
+
+    use super::WindowsBackendError;
+
+    const DEVICE_ID: DeviceId = DeviceId(0);
+    const INJECTED_EVENT_TAG: usize = 0x4B_4252_4944_4745;
+    struct HookState {
+        engine: Engine,
+        device: DeviceId,
+        origin: Instant,
+        timer_id: Option<usize>,
+    }
+
+    thread_local! {
+        static HOOK_STATE: RefCell<Option<HookState>> = const { RefCell::new(None) };
+    }
+
+    /// A keyboard backend that owns one Windows LL hook on its run-loop thread.
+    pub struct WindowsKeyboardBackend {
+        engine: Engine,
+        device: DeviceId,
+    }
+
+    impl WindowsKeyboardBackend {
+        pub fn new(engine: Engine) -> Self {
+            Self {
+                engine,
+                device: DEVICE_ID,
+            }
+        }
+
+        /// Starts an owned hook thread and waits until its message queue is ready.
+        ///
+        /// Shutdown posts WM_QUIT to the hook thread, which wakes GetMessageW.
+        /// This avoids polling an atomic stop flag while the backend is idle.
+        pub fn spawn(self) -> Result<WindowsKeyboardThread, WindowsBackendError> {
+            let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+            let thread = thread::Builder::new()
+                .name("keybridge-win-keyboard-hook".to_owned())
+                .spawn(move || run_hook_thread(self, ready_sender))
+                .map_err(|_| WindowsBackendError::MessageLoopFailed)?;
+            let thread_id = ready_receiver
+                .recv()
+                .map_err(|_| WindowsBackendError::MessageLoopFailed)??;
+            Ok(WindowsKeyboardThread {
+                thread_id,
+                thread: Some(thread),
+            })
+        }
+    }
+
+    pub struct WindowsKeyboardThread {
+        thread_id: u32,
+        thread: Option<JoinHandle<Result<(), WindowsBackendError>>>,
+    }
+
+    impl WindowsKeyboardThread {
+        pub fn stop(mut self) -> Result<(), WindowsBackendError> {
+            let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+            if posted == 0 {
+                return Err(WindowsBackendError::MessageLoopFailed);
+            }
+            self.join()
+        }
+
+        fn join(&mut self) -> Result<(), WindowsBackendError> {
+            let Some(thread) = self.thread.take() else {
+                return Ok(());
+            };
+            thread
+                .join()
+                .map_err(|_| WindowsBackendError::MessageLoopFailed)?
+        }
+    }
+
+    impl Drop for WindowsKeyboardThread {
+        fn drop(&mut self) {
+            if self.thread.is_some() {
+                unsafe {
+                    PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                }
+                let _ = self.join();
+            }
+        }
+    }
+
+    fn run_hook_thread(
+        backend: WindowsKeyboardBackend,
+        ready_sender: mpsc::SyncSender<Result<u32, WindowsBackendError>>,
+    ) -> Result<(), WindowsBackendError> {
+        HOOK_STATE.with(|state| {
+            *state.borrow_mut() = Some(HookState {
+                engine: backend.engine,
+                device: backend.device,
+                origin: Instant::now(),
+                timer_id: None,
+            });
+        });
+
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), null_mut(), 0) };
+        if hook.is_null() {
+            HOOK_STATE.with(|state| *state.borrow_mut() = None);
+            let _ = ready_sender.send(Err(WindowsBackendError::HookUnavailable));
+            return Err(WindowsBackendError::HookUnavailable);
+        }
+
+        let mut message = MSG::default();
+        unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE) };
+        let thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        if ready_sender.send(Ok(thread_id)).is_err() {
+            unsafe { UnhookWindowsHookEx(hook) };
+            HOOK_STATE.with(|state| *state.borrow_mut() = None);
+            return Ok(());
+        }
+
+        let loop_result = loop {
+            let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+            if result == -1 {
+                break Err(WindowsBackendError::MessageLoopFailed);
+            }
+            if result == 0 {
+                break Ok(());
+            }
+            let timer_matches = HOOK_STATE.with(|cell| {
+                cell.borrow().as_ref().and_then(|state| state.timer_id) == Some(message.wParam)
+            });
+            if message.message == WM_TIMER && timer_matches {
+                HOOK_STATE.with(|cell| {
+                    let mut state_ref = cell.borrow_mut();
+                    let Some(hook_state) = state_ref.as_mut() else {
+                        return;
+                    };
+                    stop_timer(hook_state);
+                    let now_ns = hook_state
+                        .origin
+                        .elapsed()
+                        .as_nanos()
+                        .try_into()
+                        .unwrap_or(u64::MAX);
+                    match hook_state.engine.tick(now_ns) {
+                        Ok(result) => {
+                            if !send_outputs(&mut hook_state.engine, result.outputs) {
+                                unsafe { PostQuitMessage(0) };
+                                return;
+                            }
+                            if !update_tap_hold_timer(hook_state)
+                                && !force_pending_holds(hook_state)
+                            {
+                                stop_timer(hook_state);
+                                unsafe { PostQuitMessage(0) };
+                            }
+                        }
+                        Err(_) => {
+                            release_engine_outputs(&mut hook_state.engine);
+                            stop_timer(hook_state);
+                        }
+                    }
+                });
+                continue;
+            }
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        };
+
+        HOOK_STATE.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                stop_timer(state);
+            }
+        });
+        unsafe { UnhookWindowsHookEx(hook) };
+        let engine = HOOK_STATE.with(|state| state.borrow_mut().take().map(|state| state.engine));
+        if let Some(mut engine) = engine {
+            release_engine_outputs(&mut engine);
+        }
+        loop_result
+    }
+
+    unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code < 0 || lparam == 0 {
+            return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+        }
+
+        let data = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        if data.flags & LLKHF_INJECTED != 0 || data.dwExtraInfo == INJECTED_EVENT_TAG {
+            return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+        }
+
+        let state = match wparam as u32 {
+            WM_KEYDOWN | WM_SYSKEYDOWN => PressState::Down,
+            WM_KEYUP | WM_SYSKEYUP => PressState::Up,
+            _ => return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) },
+        };
+        let Some(key) =
+            super::scan_code_to_hid(data.scanCode as u16, data.flags & LLKHF_EXTENDED != 0)
+        else {
+            return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+        };
+
+        HOOK_STATE.with(|cell| {
+            let mut state_ref = cell.borrow_mut();
+            let Some(hook_state) = state_ref.as_mut() else {
+                return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+            };
+            let event = InputEvent {
+                device: hook_state.device,
+                input: InputCode::Key(key),
+                state,
+                timestamp_ns: hook_state
+                    .origin
+                    .elapsed()
+                    .as_nanos()
+                    .try_into()
+                    .unwrap_or(u64::MAX),
+            };
+            let result = match hook_state.engine.process(event) {
+                Ok(result) => result,
+                Err(_) => {
+                    release_engine_outputs(&mut hook_state.engine);
+                    stop_timer(hook_state);
+                    unsafe { PostQuitMessage(0) };
+                    return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+                }
+            };
+
+            if !send_outputs(&mut hook_state.engine, result.outputs) {
+                stop_timer(hook_state);
+                unsafe { PostQuitMessage(0) };
+                return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+            }
+
+            if !update_tap_hold_timer(hook_state) && !force_pending_holds(hook_state) {
+                stop_timer(hook_state);
+                unsafe { PostQuitMessage(0) };
+                return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+            }
+            match result.original {
+                OriginalDisposition::Forward => unsafe {
+                    CallNextHookEx(null_mut(), code, wparam, lparam)
+                },
+                OriginalDisposition::Suppress => 1,
+            }
+        })
+    }
+
+    fn update_tap_hold_timer(state: &mut HookState) -> bool {
+        let Some(deadline_ns) = state.engine.next_deadline_ns() else {
+            stop_timer(state);
+            return true;
+        };
+        stop_timer(state);
+        let elapsed_ns = state
+            .origin
+            .elapsed()
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let remaining_ns = deadline_ns.saturating_sub(elapsed_ns);
+        let delay_ms = super::timer_delay_ms(remaining_ns);
+        // With a null window, SetTimer returns the actual identifier. The
+        // requested ID is ignored when it does not already name a timer on
+        // this thread, so always retain the returned ID for WM_TIMER cleanup.
+        let timer_id = unsafe { SetTimer(null_mut(), 0, delay_ms, None) };
+        if timer_id == 0 {
+            return false;
+        }
+        state.timer_id = Some(timer_id);
+        true
+    }
+
+    fn stop_timer(state: &mut HookState) {
+        if let Some(timer_id) = state.timer_id.take() {
+            unsafe { KillTimer(null_mut(), timer_id) };
+        }
+    }
+
+    fn force_pending_holds(state: &mut HookState) -> bool {
+        let Ok(result) = state.engine.tick(u64::MAX) else {
+            release_engine_outputs(&mut state.engine);
+            return false;
+        };
+        send_outputs(&mut state.engine, result.outputs)
+    }
+
+    fn send_outputs(engine: &mut Engine, outputs: Vec<keybridge_model::OutputKeyEvent>) -> bool {
+        for output in outputs {
+            if !send_key(output.key, output.state) {
+                release_engine_outputs(engine);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release_engine_outputs(engine: &mut Engine) {
+        for release in engine.release_all().outputs {
+            let _ = send_key(release.key, release.state);
+        }
+    }
+
+    fn send_key(key: KeyCode, state: PressState) -> bool {
+        let Some((scan_code, extended)) = super::hid_to_scan_code(key) else {
+            return false;
+        };
+        let mut flags = KEYEVENTF_SCANCODE;
+        if state == PressState::Up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: scan_code,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECTED_EVENT_TAG,
+                },
+            },
+        };
+        unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use platform::{WindowsKeyboardBackend, WindowsKeyboardThread};
+
+#[cfg(not(target_os = "windows"))]
+pub struct WindowsKeyboardBackend;
+
+#[cfg(not(target_os = "windows"))]
+impl WindowsKeyboardBackend {
+    pub fn new(_engine: Engine) -> Self {
+        Self
+    }
+
+    pub fn spawn(self) -> Result<WindowsKeyboardThread, WindowsBackendError> {
+        Err(WindowsBackendError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct WindowsKeyboardThread;
+
+#[cfg(not(target_os = "windows"))]
+impl WindowsKeyboardThread {
+    pub fn stop(self) -> Result<(), WindowsBackendError> {
+        Err(WindowsBackendError::UnsupportedPlatform)
+    }
+}
+
+/// Converts a Windows Set-1 scan code to USB HID keyboard usage.
+pub fn scan_code_to_hid(scan_code: u16, extended: bool) -> Option<KeyCode> {
+    let hid = match (scan_code, extended) {
+        (0x1e, false) => 0x04,
+        (0x30, false) => 0x05,
+        (0x2e, false) => 0x06,
+        (0x20, false) => 0x07,
+        (0x12, false) => 0x08,
+        (0x21, false) => 0x09,
+        (0x22, false) => 0x0a,
+        (0x23, false) => 0x0b,
+        (0x17, false) => 0x0c,
+        (0x24, false) => 0x0d,
+        (0x25, false) => 0x0e,
+        (0x26, false) => 0x0f,
+        (0x32, false) => 0x10,
+        (0x31, false) => 0x11,
+        (0x18, false) => 0x12,
+        (0x19, false) => 0x13,
+        (0x10, false) => 0x14,
+        (0x13, false) => 0x15,
+        (0x1f, false) => 0x16,
+        (0x14, false) => 0x17,
+        (0x16, false) => 0x18,
+        (0x2f, false) => 0x19,
+        (0x11, false) => 0x1a,
+        (0x2d, false) => 0x1b,
+        (0x15, false) => 0x1c,
+        (0x2c, false) => 0x1d,
+        (0x02, false) => 0x1e,
+        (0x03, false) => 0x1f,
+        (0x04, false) => 0x20,
+        (0x05, false) => 0x21,
+        (0x06, false) => 0x22,
+        (0x07, false) => 0x23,
+        (0x08, false) => 0x24,
+        (0x09, false) => 0x25,
+        (0x0a, false) => 0x26,
+        (0x0b, false) => 0x27,
+        (0x1c, false) => 0x28,
+        (0x01, false) => 0x29,
+        (0x0e, false) => 0x2a,
+        (0x0f, false) => 0x2b,
+        (0x39, false) => 0x2c,
+        (0x0c, false) => 0x2d,
+        (0x0d, false) => 0x2e,
+        (0x1a, false) => 0x2f,
+        (0x1b, false) => 0x30,
+        (0x2b, false) => 0x31,
+        (0x27, false) => 0x33,
+        (0x28, false) => 0x34,
+        (0x29, false) => 0x35,
+        (0x33, false) => 0x36,
+        (0x34, false) => 0x37,
+        (0x35, false) => 0x38,
+        (0x3a, false) => 0x39,
+        (0x3b, false) => 0x3a,
+        (0x3c, false) => 0x3b,
+        (0x3d, false) => 0x3c,
+        (0x3e, false) => 0x3d,
+        (0x3f, false) => 0x3e,
+        (0x40, false) => 0x3f,
+        (0x41, false) => 0x40,
+        (0x42, false) => 0x41,
+        (0x43, false) => 0x42,
+        (0x44, false) => 0x43,
+        (0x57, false) => 0x44,
+        (0x58, false) => 0x45,
+        (0x37, true) => 0x46,
+        (0x46, false) => 0x47,
+        (0x45, false) => 0x53,
+        (0x35, true) => 0x54,
+        (0x37, false) => 0x55,
+        (0x4a, false) => 0x56,
+        (0x4e, false) => 0x57,
+        (0x1c, true) => 0x58,
+        (0x4f, false) => 0x59,
+        (0x50, false) => 0x5a,
+        (0x51, false) => 0x5b,
+        (0x4b, false) => 0x5c,
+        (0x4c, false) => 0x5d,
+        (0x4d, false) => 0x5e,
+        (0x47, false) => 0x5f,
+        (0x48, false) => 0x60,
+        (0x49, false) => 0x61,
+        (0x52, false) => 0x62,
+        (0x53, false) => 0x63,
+        (0x56, false) => 0x64,
+        (0x5d, true) => 0x65,
+        (0x48, true) => 0x52,
+        (0x50, true) => 0x51,
+        (0x4b, true) => 0x50,
+        (0x4d, true) => 0x4f,
+        (0x47, true) => 0x4a,
+        (0x4f, true) => 0x4d,
+        (0x49, true) => 0x4b,
+        (0x51, true) => 0x4e,
+        (0x53, true) => 0x4c,
+        (0x1d, false) => 0xe0,
+        (0x2a, false) => 0xe1,
+        (0x38, false) => 0xe2,
+        (0x5b, true) => 0xe3,
+        (0x1d, true) => 0xe4,
+        (0x36, false) => 0xe5,
+        (0x38, true) => 0xe6,
+        (0x5c, true) => 0xe7,
+        _ => return None,
+    };
+    Some(KeyCode(hid))
+}
+
+/// Converts USB HID keyboard usage to a Windows Set-1 scan code.
+pub fn hid_to_scan_code(key: KeyCode) -> Option<(u16, bool)> {
+    (0..=0xff).find_map(|scan_code| {
+        for extended in [false, true] {
+            if scan_code_to_hid(scan_code, extended) == Some(key) {
+                return Some((scan_code, extended));
+            }
+        }
+        None
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn timer_delay_ms(remaining_ns: u64) -> u32 {
+    let rounded_ms = remaining_ns
+        .saturating_add(999_999)
+        .checked_div(1_000_000)
+        .unwrap_or(1);
+    rounded_ms.clamp(10, 0x7fff_ffff) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hid_to_scan_code, scan_code_to_hid, timer_delay_ms};
+    use keybridge_model::KeyCode;
+
+    #[test]
+    fn common_scan_codes_round_trip() {
+        for key in [
+            KeyCode(0x04),
+            KeyCode(0x1d),
+            KeyCode(0x28),
+            KeyCode(0x29),
+            KeyCode(0x46),
+            KeyCode(0x53),
+            KeyCode(0x54),
+            KeyCode(0x58),
+            KeyCode(0x5f),
+            KeyCode(0x62),
+            KeyCode(0x63),
+            KeyCode(0xe0),
+            KeyCode(0xe4),
+            KeyCode(0xe6),
+        ] {
+            let (scan, extended) = hid_to_scan_code(key).expect("key should have a scan code");
+            assert_eq!(scan_code_to_hid(scan, extended), Some(key));
+        }
+    }
+
+    #[test]
+    fn right_alt_and_extended_navigation_keys_are_distinct() {
+        assert_eq!(scan_code_to_hid(0x38, false), Some(KeyCode(0xe2)));
+        assert_eq!(scan_code_to_hid(0x38, true), Some(KeyCode(0xe6)));
+        assert_eq!(scan_code_to_hid(0x4b, true), Some(KeyCode(0x50)));
+        assert_eq!(scan_code_to_hid(0x4b, false), Some(KeyCode(0x5c)));
+    }
+
+    #[test]
+    fn keypad_and_navigation_scancodes_remain_distinct() {
+        assert_eq!(scan_code_to_hid(0x4f, false), Some(KeyCode(0x59)));
+        assert_eq!(scan_code_to_hid(0x4f, true), Some(KeyCode(0x4d)));
+        assert_eq!(scan_code_to_hid(0x1c, false), Some(KeyCode(0x28)));
+        assert_eq!(scan_code_to_hid(0x1c, true), Some(KeyCode(0x58)));
+        assert_eq!(scan_code_to_hid(0x35, true), Some(KeyCode(0x54)));
+        assert_eq!(scan_code_to_hid(0x37, true), Some(KeyCode(0x46)));
+    }
+
+    #[test]
+    fn unknown_scan_codes_are_not_guessed() {
+        assert_eq!(scan_code_to_hid(0xffff, false), None);
+        assert_eq!(hid_to_scan_code(KeyCode(0xffff)), None);
+    }
+
+    #[test]
+    fn timer_delay_respects_windows_bounds_and_rounds_up() {
+        assert_eq!(timer_delay_ms(0), 10);
+        assert_eq!(timer_delay_ms(1), 10);
+        assert_eq!(timer_delay_ms(10_000_000), 10);
+        assert_eq!(timer_delay_ms(10_000_001), 11);
+        assert_eq!(timer_delay_ms(u64::MAX), 0x7fff_ffff);
+    }
+}

@@ -12,6 +12,7 @@ keybridge-model = { path = "../keybridge-model" }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-graphics = "0.25"
+core-foundation-sys = "0.8"
 
 [lints]
 workspace = true

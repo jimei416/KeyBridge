@@ -3,7 +3,7 @@
 //! The callback makes the keep/drop decision synchronously. Slow work such as
 //! configuration I/O and GUI communication is intentionally outside this crate.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(not(target_os = "macos"))]
 use keybridge_engine::Engine;
@@ -13,21 +13,30 @@ use keybridge_model::KeyCode;
 pub enum MacBackendError {
     UnsupportedPlatform,
     TapUnavailable,
-    OutputKeyUnsupported(KeyCode),
+    BackendFailed,
+    ThreadFailed,
 }
 
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod platform {
     use std::{
         cell::RefCell,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
+            mpsc,
         },
+        thread::{self, JoinHandle},
         time::{Duration, Instant},
     };
 
-    use core_foundation::{base::TCFType, runloop::CFRunLoop, string::CFString};
+    use core_foundation::{
+        base::TCFType,
+        date::CFDate,
+        runloop::{CFRunLoop, CFRunLoopTimer},
+        string::CFString,
+    };
     use core_graphics::{
         event::{
             CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
@@ -42,8 +51,8 @@ mod platform {
 
     const DEVICE_ID: DeviceId = DeviceId(0);
     const INJECTED_EVENT_TAG: i64 = 0x4B_4252_4944_4745;
+    const TIMER_IDLE_DELAY_SECONDS: f64 = 31_536_000.0;
 
-    /// A synchronous keyboard backend for a single login session.
     pub struct MacKeyboardBackend {
         engine: Engine,
         device: DeviceId,
@@ -57,126 +66,421 @@ mod platform {
             }
         }
 
-        /// Runs the tap until `stop` is set. If macOS disables the tap, the
-        /// current run loop is stopped and a fresh tap is created. This bounds
-        /// the lifetime of every CFMachPort and avoids stacking taps after a
-        /// sleep/wake or permission interruption.
-        pub fn run_until(mut self, stop: Arc<AtomicBool>) -> Result<(), MacBackendError> {
-            let source = CGEventSource::new(CGEventSourceStateID::Private)
-                .map_err(|_| MacBackendError::TapUnavailable)?;
-            let origin = Instant::now();
-            let default_mode = CFString::from_static_string("kCFRunLoopDefaultMode");
-            let engine = RefCell::new(self.engine);
+        /// Creates the tap on its owning thread and returns a stop handle.
+        ///
+        /// Core Graphics objects remain on the thread that created them. The
+        /// returned handle only calls the thread-safe CFRunLoop stop operation
+        /// and joins the owner thread. A disabled tap stops its current loop,
+        /// is dropped, and is recreated once by the owner thread.
+        pub fn spawn(self) -> Result<MacKeyboardThread, MacBackendError> {
+            let stop_requested = Arc::new(AtomicBool::new(false));
+            let stop_for_thread = Arc::clone(&stop_requested);
+            let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+            let thread = thread::Builder::new()
+                .name("keybridge-macos-keyboard-tap".to_owned())
+                .spawn(move || run_tap_thread(self, stop_for_thread, ready_sender))
+                .map_err(|_| MacBackendError::ThreadFailed)?;
+            let run_loop = ready_receiver
+                .recv()
+                .map_err(|_| MacBackendError::ThreadFailed)??;
+            Ok(MacKeyboardThread {
+                run_loop,
+                stop_requested,
+                thread: Some(thread),
+            })
+        }
+    }
 
-            while !stop.load(Ordering::Acquire) {
-                let disabled = Arc::new(AtomicBool::new(false));
-                let disabled_for_callback = Arc::clone(&disabled);
-                let stop_for_loop = Arc::clone(&stop);
-                let source_for_callback = source.clone();
-                let engine_ref = &engine;
-                let origin_ref = origin;
-                let device = self.device;
+    pub struct MacKeyboardThread {
+        run_loop: CFRunLoop,
+        stop_requested: Arc<AtomicBool>,
+        thread: Option<JoinHandle<Result<(), MacBackendError>>>,
+    }
 
-                let result = CGEventTap::with_enabled(
-                    CGEventTapLocation::Session,
-                    CGEventTapPlacement::HeadInsertEventTap,
-                    CGEventTapOptions::Default,
-                    vec![
-                        CGEventType::KeyDown,
-                        CGEventType::KeyUp,
-                        CGEventType::TapDisabledByTimeout,
-                        CGEventType::TapDisabledByUserInput,
-                    ],
-                    move |proxy, event_type, event| {
-                        if matches!(
-                            event_type,
-                            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
-                        ) {
-                            let releases = engine_ref.borrow_mut().release_all().outputs;
+    impl MacKeyboardThread {
+        pub fn stop(mut self) -> Result<(), MacBackendError> {
+            self.request_stop();
+            self.join()
+        }
+
+        fn request_stop(&mut self) {
+            self.stop_requested.store(true, Ordering::Release);
+            // CFRunLoopStop only affects an active run. Repeat the wake while
+            // the owner is entering or recreating its tap so a stop request
+            // cannot land in the gap before CFRunLoopRun begins.
+            while self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+            {
+                wake_and_stop(&self.run_loop);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn join(&mut self) -> Result<(), MacBackendError> {
+            let Some(thread) = self.thread.take() else {
+                return Ok(());
+            };
+            thread.join().map_err(|_| MacBackendError::ThreadFailed)?
+        }
+    }
+
+    impl Drop for MacKeyboardThread {
+        fn drop(&mut self) {
+            if self.thread.is_some() {
+                self.request_stop();
+                let _ = self.join();
+            }
+        }
+    }
+
+    fn run_tap_thread(
+        backend: MacKeyboardBackend,
+        stop_requested: Arc<AtomicBool>,
+        ready_sender: mpsc::SyncSender<Result<CFRunLoop, MacBackendError>>,
+    ) -> Result<(), MacBackendError> {
+        let source = CGEventSource::new(CGEventSourceStateID::Private)
+            .map_err(|_| MacBackendError::TapUnavailable)?;
+        let default_mode = CFString::from_static_string("kCFRunLoopDefaultMode");
+        let run_loop = CFRunLoop::get_current();
+        let context = Box::new(TimerContext {
+            engine: RefCell::new(backend.engine),
+            source,
+            origin: Instant::now(),
+            run_loop: run_loop.clone(),
+            fatal: Arc::new(AtomicBool::new(false)),
+        });
+        let context_ptr = (&*context) as *const TimerContext as *mut TimerContext;
+        let timer = if context.engine.borrow().requires_timed_actions() {
+            let timer = CFRunLoopTimer::new(
+                CFDate::now().abs_time() + TIMER_IDLE_DELAY_SECONDS,
+                TIMER_IDLE_DELAY_SECONDS,
+                0,
+                0,
+                tap_hold_timer_callback,
+                context_ptr.cast(),
+            );
+            run_loop.add_timer(&timer, default_mode.as_concrete_TypeRef());
+            Some(timer)
+        } else {
+            None
+        };
+        let mut ready_sender = Some(ready_sender);
+
+        loop {
+            let disabled = Arc::new(AtomicBool::new(false));
+            let disabled_for_callback = Arc::clone(&disabled);
+            let stop_run_loop = run_loop.clone();
+            let source_for_callback = &context.source;
+            let engine_ref = &context.engine;
+            let origin_ref = context.origin;
+            let device = backend.device;
+            let fatal_for_callback = Arc::clone(&context.fatal);
+            let context_ref = &*context;
+            let timer_ptr = timer
+                .as_ref()
+                .map_or(0usize, |timer| timer.as_concrete_TypeRef() as usize);
+
+            let result = CGEventTap::with_enabled(
+                CGEventTapLocation::Session,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::Default,
+                vec![CGEventType::KeyDown, CGEventType::KeyUp],
+                move |proxy, event_type, event| {
+                    if matches!(
+                        event_type,
+                        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+                    ) {
+                        release_engine_outputs(engine_ref, source_for_callback, proxy, true);
+                        disabled_for_callback.store(true, Ordering::Release);
+                        stop_run_loop.stop();
+                        return CallbackResult::Keep;
+                    }
+
+                    if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA)
+                        == INJECTED_EVENT_TAG
+                    {
+                        return CallbackResult::Keep;
+                    }
+
+                    let Some(keycode) = u16::try_from(
+                        event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+                    )
+                    .ok()
+                    .and_then(mac_keycode_to_hid) else {
+                        return CallbackResult::Keep;
+                    };
+
+                    let state = match event_type {
+                        CGEventType::KeyDown => PressState::Down,
+                        CGEventType::KeyUp => PressState::Up,
+                        _ => return CallbackResult::Keep,
+                    };
+                    let input = InputEvent {
+                        device,
+                        input: InputCode::Key(keycode),
+                        state,
+                        timestamp_ns: origin_ref
+                            .elapsed()
+                            .as_nanos()
+                            .try_into()
+                            .unwrap_or(u64::MAX),
+                    };
+                    let Ok(mut engine_state) = engine_ref.try_borrow_mut() else {
+                        return CallbackResult::Keep;
+                    };
+                    let result = match engine_state.process(input) {
+                        Ok(result) => result,
+                        Err(_) => {
+                            let releases = engine_state.release_all().outputs;
                             for release in releases {
-                                post_key_event(
-                                    &source_for_callback,
+                                let _ = post_key_event(
+                                    source_for_callback,
                                     proxy,
                                     release.key,
                                     release.state,
                                     true,
                                 );
                             }
-                            disabled_for_callback.store(true, Ordering::Release);
+                            fatal_for_callback.store(true, Ordering::Release);
+                            stop_run_loop.stop();
                             return CallbackResult::Keep;
                         }
+                    };
 
-                        if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA)
-                            == INJECTED_EVENT_TAG
-                        {
-                            return CallbackResult::Keep;
+                    let mut output_failed = false;
+                    for output in result.outputs {
+                        if !post_key_event(
+                            source_for_callback,
+                            proxy,
+                            output.key,
+                            output.state,
+                            false,
+                        ) {
+                            output_failed = true;
+                            break;
                         }
-
-                        let Some(keycode) = event
-                            .get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE)
-                            .try_into()
-                            .ok()
-                            .and_then(mac_keycode_to_hid)
-                        else {
-                            return CallbackResult::Keep;
-                        };
-
-                        let state = match event_type {
-                            CGEventType::KeyDown => PressState::Down,
-                            CGEventType::KeyUp => PressState::Up,
-                            _ => return CallbackResult::Keep,
-                        };
-                        let input = InputEvent {
-                            device,
-                            input: InputCode::Key(keycode),
-                            state,
-                            timestamp_ns: origin_ref
-                                .elapsed()
-                                .as_nanos()
-                                .try_into()
-                                .unwrap_or(u64::MAX),
-                        };
-                        let result = match engine_ref.borrow_mut().process(input) {
-                            Ok(result) => result,
-                            Err(_) => {
-                                let _ = engine_ref.borrow_mut().release_all();
-                                return CallbackResult::Keep;
-                            }
-                        };
-
-                        for output in result.outputs {
-                            post_key_event(
-                                &source_for_callback,
+                    }
+                    if output_failed {
+                        let releases = engine_state.release_all().outputs;
+                        for release in releases {
+                            let _ = post_key_event(
+                                source_for_callback,
                                 proxy,
-                                output.key,
-                                output.state,
-                                false,
+                                release.key,
+                                release.state,
+                                true,
                             );
                         }
+                        fatal_for_callback.store(true, Ordering::Release);
+                        stop_run_loop.stop();
+                        return CallbackResult::Keep;
+                    }
+                    drop(engine_state);
+                    update_tap_timer(timer_ptr, context_ref);
 
-                        match result.original {
-                            OriginalDisposition::Forward => CallbackResult::Keep,
-                            OriginalDisposition::Suppress => CallbackResult::Drop,
-                        }
-                    },
-                    || {
-                        while !stop_for_loop.load(Ordering::Acquire)
-                            && !disabled.load(Ordering::Acquire)
-                        {
-                            CFRunLoop::run_in_mode(
-                                default_mode.as_concrete_TypeRef(),
-                                Duration::from_millis(100),
-                                false,
-                            );
-                        }
-                    },
-                );
+                    match result.original {
+                        OriginalDisposition::Forward => CallbackResult::Keep,
+                        OriginalDisposition::Suppress => CallbackResult::Drop,
+                    }
+                },
+                || {
+                    if let Some(ready_sender) = ready_sender.take() {
+                        let _ = ready_sender.send(Ok(run_loop.clone()));
+                    }
+                    while !disabled.load(Ordering::Acquire)
+                        && !context.fatal.load(Ordering::Acquire)
+                        && !stop_requested.load(Ordering::Acquire)
+                    {
+                        CFRunLoop::run_current();
+                    }
+                    release_engine_outputs(
+                        &context.engine,
+                        &context.source,
+                        std::ptr::null(),
+                        true,
+                    );
+                },
+            );
 
-                result.map_err(|_| MacBackendError::TapUnavailable)?;
+            if result.is_err() {
+                if let Some(ready_sender) = ready_sender.take() {
+                    let _ = ready_sender.send(Err(MacBackendError::TapUnavailable));
+                }
+                if let Some(timer) = timer.as_ref() {
+                    unsafe {
+                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
+                            timer.as_concrete_TypeRef(),
+                        );
+                    }
+                }
+                return Err(MacBackendError::TapUnavailable);
             }
 
-            self.engine = engine.into_inner();
-            Ok(())
+            if let Some(timer) = timer.as_ref() {
+                update_tap_timer(timer.as_concrete_TypeRef() as usize, &context);
+            }
+            if stop_requested.load(Ordering::Acquire) {
+                release_engine_outputs(&context.engine, &context.source, std::ptr::null(), true);
+                if let Some(timer) = timer.as_ref() {
+                    unsafe {
+                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
+                            timer.as_concrete_TypeRef(),
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if context.fatal.load(Ordering::Acquire) {
+                release_engine_outputs(&context.engine, &context.source, std::ptr::null(), true);
+                if let Some(timer) = timer.as_ref() {
+                    unsafe {
+                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
+                            timer.as_concrete_TypeRef(),
+                        );
+                    }
+                }
+                return Err(MacBackendError::BackendFailed);
+            }
+            if !disabled.load(Ordering::Acquire) {
+                if let Some(timer) = timer.as_ref() {
+                    unsafe {
+                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
+                            timer.as_concrete_TypeRef(),
+                        );
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    struct TimerContext {
+        engine: RefCell<Engine>,
+        source: CGEventSource,
+        origin: Instant,
+        run_loop: CFRunLoop,
+        fatal: Arc<AtomicBool>,
+    }
+
+    fn update_tap_timer(timer_ptr: usize, context: &TimerContext) {
+        if timer_ptr == 0 {
+            return;
+        }
+        let now_ns = context
+            .origin
+            .elapsed()
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let delta_seconds = context
+            .engine
+            .borrow()
+            .next_deadline_ns()
+            .map(|deadline| deadline.saturating_sub(now_ns) as f64 / 1_000_000_000.0)
+            .unwrap_or(TIMER_IDLE_DELAY_SECONDS);
+        let fire_date = CFDate::now().abs_time() + delta_seconds;
+        // SAFETY: timer_ptr points to the live CFRunLoopTimer owned by this
+        // run_tap_thread stack. It is only updated on that timer's run-loop
+        // thread, and the timer is invalidated before TimerContext is dropped.
+        unsafe {
+            core_foundation_sys::runloop::CFRunLoopTimerSetNextFireDate(
+                timer_ptr as core_foundation_sys::runloop::CFRunLoopTimerRef,
+                fire_date,
+            );
+        }
+    }
+
+    extern "C" fn tap_hold_timer_callback(
+        timer: core_foundation_sys::runloop::CFRunLoopTimerRef,
+        info: *mut std::ffi::c_void,
+    ) {
+        if info.is_null() {
+            return;
+        }
+        // SAFETY: the Box<TimerContext> lives until the timer is invalidated
+        // and dropped on the owning run-loop thread.
+        let context = unsafe { &*(info as *const TimerContext) };
+        let now_ns = context
+            .origin
+            .elapsed()
+            .as_nanos()
+            .try_into()
+            .unwrap_or(u64::MAX);
+        let Ok(mut engine) = context.engine.try_borrow_mut() else {
+            context.fatal.store(true, Ordering::Release);
+            context.run_loop.stop();
+            return;
+        };
+        let result = match engine.tick(now_ns) {
+            Ok(result) => result,
+            Err(_) => {
+                let releases = engine.release_all().outputs;
+                for release in releases {
+                    let _ = post_key_event(
+                        &context.source,
+                        std::ptr::null(),
+                        release.key,
+                        release.state,
+                        true,
+                    );
+                }
+                context.fatal.store(true, Ordering::Release);
+                context.run_loop.stop();
+                return;
+            }
+        };
+        for output in result.outputs {
+            if !post_key_event(
+                &context.source,
+                std::ptr::null(),
+                output.key,
+                output.state,
+                true,
+            ) {
+                let releases = engine.release_all().outputs;
+                for release in releases {
+                    let _ = post_key_event(
+                        &context.source,
+                        std::ptr::null(),
+                        release.key,
+                        release.state,
+                        true,
+                    );
+                }
+                context.fatal.store(true, Ordering::Release);
+                context.run_loop.stop();
+                return;
+            }
+        }
+        drop(engine);
+        update_tap_timer(timer as usize, context);
+    }
+
+    fn wake_and_stop(run_loop: &CFRunLoop) {
+        // Core Foundation documents CFRunLoopStop as callable from another
+        // thread. WakeUp closes the race where stop arrives while the loop is
+        // waiting in run_in_mode. The reference remains valid because the
+        // thread handle is joined before the CFRunLoop is dropped.
+        unsafe {
+            core_foundation_sys::runloop::CFRunLoopStop(run_loop.as_concrete_TypeRef());
+            core_foundation_sys::runloop::CFRunLoopWakeUp(run_loop.as_concrete_TypeRef());
+        }
+    }
+
+    fn release_engine_outputs(
+        engine: &RefCell<Engine>,
+        source: &CGEventSource,
+        proxy: core_graphics::event::CGEventTapProxy,
+        use_session_post: bool,
+    ) {
+        let Ok(mut engine) = engine.try_borrow_mut() else {
+            return;
+        };
+        let releases = engine.release_all().outputs;
+        for release in releases {
+            let _ = post_key_event(source, proxy, release.key, release.state, use_session_post);
         }
     }
 
@@ -186,14 +490,14 @@ mod platform {
         key: KeyCode,
         state: PressState,
         use_session_post: bool,
-    ) {
+    ) -> bool {
         let Some(mac_keycode) = hid_to_mac_keycode(key) else {
-            return;
+            return false;
         };
         let Ok(event) =
             CGEvent::new_keyboard_event(source.clone(), mac_keycode, state == PressState::Down)
         else {
-            return;
+            return false;
         };
         event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, INJECTED_EVENT_TAG);
         if use_session_post {
@@ -201,11 +505,12 @@ mod platform {
         } else {
             event.post_from_tap(proxy);
         }
+        true
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use platform::MacKeyboardBackend;
+pub use platform::{MacKeyboardBackend, MacKeyboardThread};
 
 #[cfg(not(target_os = "macos"))]
 pub struct MacKeyboardBackend;
@@ -216,10 +521,17 @@ impl MacKeyboardBackend {
         Self
     }
 
-    pub fn run_until(
-        self,
-        _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<(), MacBackendError> {
+    pub fn spawn(self) -> Result<MacKeyboardThread, MacBackendError> {
+        Err(MacBackendError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub struct MacKeyboardThread;
+
+#[cfg(not(target_os = "macos"))]
+impl MacKeyboardThread {
+    pub fn stop(self) -> Result<(), MacBackendError> {
         Err(MacBackendError::UnsupportedPlatform)
     }
 }
@@ -289,6 +601,23 @@ pub fn mac_keycode_to_hid(keycode: u16) -> Option<KeyCode> {
         0x3e => 0xe4,
         0x24 => 0x28,
         0x4c => 0x58,
+        0x41 => 0x63,
+        0x43 => 0x55,
+        0x45 => 0x57,
+        0x47 => 0x53,
+        0x4b => 0x54,
+        0x4e => 0x56,
+        0x51 => 0x67,
+        0x52 => 0x62,
+        0x53 => 0x59,
+        0x54 => 0x5a,
+        0x55 => 0x5b,
+        0x56 => 0x5c,
+        0x57 => 0x5d,
+        0x58 => 0x5e,
+        0x59 => 0x5f,
+        0x5b => 0x60,
+        0x5c => 0x61,
         0x73 => 0x4a,
         0x74 => 0x4b,
         0x77 => 0x4d,
@@ -332,7 +661,9 @@ mod tests {
 
     #[test]
     fn common_hid_keys_round_trip() {
-        for keycode in [0x04, 0x1d, 0x28, 0x29, 0xe0, 0x52] {
+        for keycode in [
+            0x04, 0x1d, 0x28, 0x29, 0x53, 0x54, 0x58, 0x5f, 0x62, 0x63, 0xe0, 0x52,
+        ] {
             let mac = hid_to_mac_keycode(KeyCode(keycode)).expect("key should be mapped");
             assert_eq!(mac_keycode_to_hid(mac), Some(KeyCode(keycode)));
         }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/keybridge-model", "crates/keybridge-engine", "crates/keybridge-macos"]
+members = ["crates/keybridge-model", "crates/keybridge-engine", "crates/keybridge-macos", "crates/keybridge-windows"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,4 +9,4 @@ rust-version = "1.85"
 license = "MIT"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
