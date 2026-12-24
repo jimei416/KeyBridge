@@ -4,6 +4,7 @@ members = [
     "crates/keybridge-model",
     "crates/keybridge-engine",
     "crates/keybridge-config",
+    "crates/keybridge-daemon",
     "crates/keybridge-macos",
     "crates/keybridge-windows",
 ]

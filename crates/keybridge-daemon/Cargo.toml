@@ -1,0 +1,20 @@
+[package]
+name = "keybridge-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ctrlc = "3.4"
+keybridge-config = { path = "../keybridge-config" }
+keybridge-engine = { path = "../keybridge-engine" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keybridge-macos = { path = "../keybridge-macos" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keybridge-windows = { path = "../keybridge-windows" }
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+schema_version = 1
+profile = "default"
+
+[[rules]]
+# USB HID Caps Lock -> Escape tap, Left Control hold.
+from = 57
+action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_other_key = true }
