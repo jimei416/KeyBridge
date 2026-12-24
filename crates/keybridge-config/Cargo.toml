@@ -9,6 +9,7 @@ license.workspace = true
 arc-swap = "1"
 keybridge-engine = { path = "../keybridge-engine" }
 keybridge-model = { path = "../keybridge-model" }
+notify = "8"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 

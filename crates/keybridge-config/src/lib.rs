@@ -6,11 +6,20 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
 use arc_swap::ArcSwap;
 use keybridge_engine::{Engine, KeyMapping, KeyRule, MappingAction, TapHoldMapping};
 use keybridge_model::KeyCode;
+use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -28,6 +37,239 @@ pub struct CompiledConfig {
 /// previous snapshot untouched.
 pub struct ConfigStore {
     current: ArcSwap<CompiledConfig>,
+}
+
+enum WatchMessage {
+    Change(notify::Result<Event>),
+    Shutdown,
+}
+
+/// Outcome delivered by the configuration file watcher.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WatchStatus {
+    Reloaded { profile: String },
+    ReloadRejected { message: String },
+    WatchError { message: String },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WatchStartError {
+    ThreadStart(String),
+    WatchSetup(String),
+    InitialRead(String),
+    InitialConfig(ConfigError),
+    WorkerStopped,
+}
+
+/// Watches the parent directory so editors that save with atomic rename are
+/// handled, while still filtering notifications to the configured file.
+pub struct ConfigFileWatcher {
+    store: Arc<ConfigStore>,
+    statuses: Receiver<WatchStatus>,
+    shutdown: Sender<WatchMessage>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ConfigFileWatcher {
+    /// Registers the native watcher, explicitly loads the initial file, and
+    /// returns only after both startup steps succeed.
+    pub fn start(path: impl AsRef<Path>) -> Result<Self, WatchStartError> {
+        let path = absolute_path(path.as_ref()).map_err(WatchStartError::InitialRead)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| WatchStartError::WatchSetup("config path has no parent".into()))?
+            .to_path_buf();
+        let target = path.clone();
+        let (message_sender, message_receiver) = mpsc::channel();
+        let (status_sender, status_receiver) = mpsc::channel();
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let shutdown_sender = message_sender.clone();
+
+        let thread = thread::Builder::new()
+            .name("keybridge-config-watch".into())
+            .spawn(move || {
+                run_config_watcher(
+                    target,
+                    parent,
+                    message_sender,
+                    message_receiver,
+                    status_sender,
+                    ready_sender,
+                );
+            })
+            .map_err(|error| WatchStartError::ThreadStart(error.to_string()))?;
+
+        match ready_receiver.recv() {
+            Ok(Ok(store)) => Ok(Self {
+                store,
+                statuses: status_receiver,
+                shutdown: shutdown_sender,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(WatchStartError::WorkerStopped)
+            }
+        }
+    }
+
+    pub fn store(&self) -> Arc<ConfigStore> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn try_status(&self) -> Result<WatchStatus, mpsc::TryRecvError> {
+        self.statuses.try_recv()
+    }
+
+    pub fn recv_status_timeout(&self, timeout: Duration) -> Result<WatchStatus, RecvTimeoutError> {
+        self.statuses.recv_timeout(timeout)
+    }
+}
+
+impl Drop for ConfigFileWatcher {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(WatchMessage::Shutdown);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn run_config_watcher(
+    path: PathBuf,
+    parent: PathBuf,
+    callback_sender: Sender<WatchMessage>,
+    messages: Receiver<WatchMessage>,
+    statuses: Sender<WatchStatus>,
+    ready: SyncSender<Result<Arc<ConfigStore>, WatchStartError>>,
+) {
+    let callback = move |result| {
+        let _ = callback_sender.send(WatchMessage::Change(result));
+    };
+    let mut watcher = match RecommendedWatcher::new(callback, NotifyConfig::default()) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            let _ = ready.send(Err(WatchStartError::WatchSetup(error.to_string())));
+            return;
+        }
+    };
+    if let Err(error) = watcher.watch(&parent, RecursiveMode::NonRecursive) {
+        let _ = ready.send(Err(WatchStartError::WatchSetup(error.to_string())));
+        return;
+    }
+
+    // The watcher is active before the initial read. Any concurrent change is
+    // queued and processed after startup, so a rename cannot be missed.
+    let source = match std::fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(error) => {
+            let _ = ready.send(Err(WatchStartError::InitialRead(error.to_string())));
+            return;
+        }
+    };
+    let initial = match compile_toml(&source) {
+        Ok(config) => config,
+        Err(error) => {
+            let _ = ready.send(Err(WatchStartError::InitialConfig(error)));
+            return;
+        }
+    };
+    let profile = initial.profile.clone();
+    let store = Arc::new(ConfigStore::new(initial));
+    if ready.send(Ok(Arc::clone(&store))).is_err() {
+        return;
+    }
+    let _ = statuses.send(WatchStatus::Reloaded { profile });
+
+    while let Ok(message) = messages.recv() {
+        let WatchMessage::Change(result) = message else {
+            break;
+        };
+        let event = match result {
+            Ok(event) => event,
+            Err(error) => {
+                let _ = statuses.send(WatchStatus::WatchError {
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
+        if !event.paths.iter().any(|changed| same_path(changed, &path)) {
+            continue;
+        }
+        if wait_for_quiet_period(&messages) {
+            break;
+        }
+
+        let mut last_error = None;
+        let retry_delays = [
+            Duration::ZERO,
+            Duration::from_millis(40),
+            Duration::from_millis(80),
+            Duration::from_millis(160),
+            Duration::from_millis(320),
+        ];
+        for delay in retry_delays {
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            match std::fs::read_to_string(&path) {
+                Ok(source) => match store.reload_toml(&source) {
+                    Ok(config) => {
+                        let _ = statuses.send(WatchStatus::Reloaded {
+                            profile: config.profile.clone(),
+                        });
+                        last_error = None;
+                        break;
+                    }
+                    Err(error) => last_error = Some(error.to_string()),
+                },
+                Err(error) => last_error = Some(error.to_string()),
+            }
+        }
+        if let Some(message) = last_error {
+            let _ = statuses.send(WatchStatus::ReloadRejected { message });
+        }
+    }
+    let _ = watcher.unwatch(&parent);
+}
+
+fn wait_for_quiet_period(messages: &Receiver<WatchMessage>) -> bool {
+    loop {
+        match messages.recv_timeout(Duration::from_millis(80)) {
+            Ok(WatchMessage::Shutdown) => return true,
+            Ok(WatchMessage::Change(_)) => continue,
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| error.to_string())?
+            .join(path)
+    };
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| "config path has no parent".to_owned())?
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let file_name = absolute
+        .file_name()
+        .ok_or_else(|| "config path has no file name".to_owned())?;
+    Ok(parent.join(file_name))
+}
+
+fn same_path(changed: &Path, target: &Path) -> bool {
+    changed == target
 }
 
 impl ConfigStore {
@@ -48,7 +290,7 @@ impl ConfigStore {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConfigError {
     Parse(String),
     UnsupportedSchemaVersion(u32),
@@ -58,6 +300,35 @@ pub enum ConfigError {
     ZeroTimeout { from: u16 },
     TimeoutOverflow { from: u16 },
     Engine(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(message) => write!(formatter, "TOML parsing failed: {message}"),
+            Self::UnsupportedSchemaVersion(version) => {
+                write!(formatter, "unsupported schema version {version}")
+            }
+            Self::EmptyProfile => formatter.write_str("profile name must not be empty"),
+            Self::EmptyRules => formatter.write_str("at least one mapping rule is required"),
+            Self::InvalidKeyCode { field, value } => {
+                write!(formatter, "invalid HID key code {value} in {field}")
+            }
+            Self::ZeroTimeout { from } => {
+                write!(
+                    formatter,
+                    "Tap-Hold timeout must be positive for source key {from}"
+                )
+            }
+            Self::TimeoutOverflow { from } => {
+                write!(
+                    formatter,
+                    "Tap-Hold timeout is too large for source key {from}"
+                )
+            }
+            Self::Engine(message) => write!(formatter, "invalid mapping rules: {message}"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -307,5 +578,72 @@ mod tests {
         let updated = store.reload_toml(&updated_source).expect("reload config");
         assert_eq!(Arc::as_ptr(&updated), Arc::as_ptr(&store.snapshot()));
         assert_eq!(updated.profile, "default");
+    }
+
+    #[test]
+    fn native_watcher_reloads_atomic_replace_and_keeps_last_good_snapshot() {
+        use std::{
+            fs,
+            sync::atomic::{AtomicU64, Ordering},
+            time::{Duration, Instant},
+        };
+
+        static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+        let directory = std::env::temp_dir().join(format!(
+            "keybridge-config-watch-{}-{}",
+            std::process::id(),
+            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&directory).expect("temporary config directory");
+        let path = directory.join("config.toml");
+        fs::write(&path, basic_config("{ type = \"key\", to = 5 }")).expect("initial config file");
+        let watcher = super::ConfigFileWatcher::start(&path).expect("watcher should start");
+        let store = watcher.store();
+        let initial = store.snapshot();
+        assert!(matches!(
+            watcher.recv_status_timeout(Duration::from_secs(2)),
+            Ok(super::WatchStatus::Reloaded { .. })
+        ));
+
+        fs::write(&path, "schema_version = [").expect("write invalid config");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let rejected = loop {
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not reject invalid config"
+            );
+            match watcher.recv_status_timeout(Duration::from_millis(250)) {
+                Ok(super::WatchStatus::ReloadRejected { .. }) => break true,
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => panic!("watcher status channel failed: {error}"),
+            }
+        };
+        assert!(rejected);
+        assert!(Arc::ptr_eq(&initial, &store.snapshot()));
+
+        let replacement = directory.join("config.toml.new");
+        fs::write(&replacement, basic_config("{ type = \"key\", to = 6 }"))
+            .expect("write replacement config");
+        fs::rename(&replacement, &path).expect("atomically replace config");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let updated = loop {
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not reload replacement"
+            );
+            match watcher.recv_status_timeout(Duration::from_millis(250)) {
+                Ok(super::WatchStatus::Reloaded { .. }) => {
+                    let snapshot = store.snapshot();
+                    if !Arc::ptr_eq(&initial, &snapshot) {
+                        break snapshot;
+                    }
+                }
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(error) => panic!("watcher status channel failed: {error}"),
+            }
+        };
+        assert!(!Arc::ptr_eq(&initial, &updated));
+        drop(watcher);
+        fs::remove_dir_all(directory).expect("remove temporary config directory");
     }
 }
