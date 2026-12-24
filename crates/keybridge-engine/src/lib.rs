@@ -92,12 +92,14 @@ struct PendingTapHold {
 /// keeps a held key balanced even if configuration replacement is added later.
 /// Tap-Hold mappings remain pending until their timer expires or the source key
 /// is released.
+#[derive(Clone)]
 pub struct Engine {
     mappings: HashMap<KeyCode, MappingAction>,
     active_mappings: HashMap<PhysicalKey, KeyCode>,
     pending_tap_holds: HashMap<PhysicalKey, PendingTapHold>,
     output_holders: HashMap<KeyCode, usize>,
     observed_down: HashSet<PhysicalKey>,
+    paused_suppressed_keys: HashSet<PhysicalKey>,
     paused: bool,
 }
 
@@ -125,12 +127,37 @@ impl Engine {
             pending_tap_holds: HashMap::new(),
             output_holders: HashMap::new(),
             observed_down: HashSet::new(),
+            paused_suppressed_keys: HashSet::new(),
             paused: false,
         })
     }
 
     pub fn process(&mut self, event: InputEvent) -> Result<ProcessResult, EngineStateError> {
         if self.paused {
+            let InputCode::Key(key) = event.input else {
+                return Ok(forward_original());
+            };
+            let physical_key = PhysicalKey {
+                device: event.device,
+                key,
+            };
+            if self.paused_suppressed_keys.contains(&physical_key) {
+                return match event.state {
+                    PressState::Down if self.active_mappings.contains_key(&physical_key) => {
+                        self.process_key_down(physical_key, event.timestamp_ns)
+                    }
+                    PressState::Down => Ok(suppress_with(Vec::new())),
+                    PressState::Up if self.active_mappings.contains_key(&physical_key) => {
+                        let result = self.process_key_up(physical_key)?;
+                        self.paused_suppressed_keys.remove(&physical_key);
+                        Ok(result)
+                    }
+                    PressState::Up => {
+                        self.paused_suppressed_keys.remove(&physical_key);
+                        Ok(suppress_with(Vec::new()))
+                    }
+                };
+            }
             return Ok(forward_original());
         }
         let InputCode::Key(key) = event.input else {
@@ -150,7 +177,30 @@ impl Engine {
             }
         }
         if event.state == PressState::Down && self.is_emergency_escape(physical_key) {
-            let outputs = self.pause().outputs;
+            let replay_modifiers = [
+                LEFT_CONTROL,
+                RIGHT_CONTROL,
+                LEFT_SHIFT,
+                RIGHT_SHIFT,
+                LEFT_ALT,
+                RIGHT_ALT,
+            ]
+            .into_iter()
+            .map(|key| PhysicalKey {
+                device: physical_key.device,
+                key,
+            })
+            .filter(|modifier| {
+                self.observed_down.contains(modifier)
+                    && (self.active_mappings.contains_key(modifier)
+                        || self.pending_tap_holds.contains_key(modifier))
+            })
+            .collect::<Vec<_>>();
+            let mut outputs = self.pause().outputs;
+            for modifier in replay_modifiers {
+                let replayed = self.press_output(modifier, modifier.key)?;
+                outputs.extend(replayed.outputs);
+            }
             return Ok(ProcessResult {
                 original: OriginalDisposition::Forward,
                 outputs,
@@ -189,14 +239,23 @@ impl Engine {
     /// The operation is idempotent. Callers should emit the returned key-up
     /// events before disabling their platform capture backend.
     pub fn pause(&mut self) -> ReleaseResult {
+        let suppressed = self
+            .active_mappings
+            .keys()
+            .chain(self.pending_tap_holds.keys())
+            .copied()
+            .collect::<Vec<_>>();
         self.paused = true;
         self.observed_down.clear();
-        self.release_all()
+        let released = self.release_all();
+        self.paused_suppressed_keys.extend(suppressed);
+        released
     }
 
     /// Resumes mapping after a complete configuration or lifecycle check.
     pub fn resume(&mut self) {
         self.paused = false;
+        self.paused_suppressed_keys.clear();
     }
 
     pub fn is_paused(&self) -> bool {
@@ -240,6 +299,8 @@ impl Engine {
     /// because device removal cannot be treated as an intentional short press.
     pub fn release_device(&mut self, device: DeviceId) -> ReleaseResult {
         self.observed_down
+            .retain(|physical_key| physical_key.device != device);
+        self.paused_suppressed_keys
             .retain(|physical_key| physical_key.device != device);
         self.pending_tap_holds
             .retain(|physical_key, _| physical_key.device != device);
@@ -285,6 +346,7 @@ impl Engine {
         self.pending_tap_holds.clear();
         self.output_holders.clear();
         self.observed_down.clear();
+        self.paused_suppressed_keys.clear();
         ReleaseResult { outputs }
     }
 
@@ -810,9 +872,13 @@ mod tests {
         assert!(engine.is_paused());
         let paused_down = engine
             .process(event(DEVICE_ONE, KEY_A, PressState::Down, 1))
-            .expect("paused input");
-        assert_eq!(paused_down.original, OriginalDisposition::Forward);
+            .expect("repeated paused input");
+        assert_eq!(paused_down.original, OriginalDisposition::Suppress);
         assert!(paused_down.outputs.is_empty());
+        let unmapped_while_paused = engine
+            .process(event(DEVICE_ONE, KEY_C, PressState::Down, 1))
+            .expect("unmapped paused input");
+        assert_eq!(unmapped_while_paused.original, OriginalDisposition::Forward);
 
         engine.resume();
         let resumed_down = engine
@@ -862,11 +928,72 @@ mod tests {
                 state: PressState::Up
             }]
         );
+        let mapped_key_up = engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Up, 3))
+            .expect("paused key-up should be balanced");
+        assert_eq!(mapped_key_up.original, OriginalDisposition::Suppress);
+        assert!(mapped_key_up.outputs.is_empty());
         let after = engine
-            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 3))
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 4))
             .expect("paused input should pass through");
         assert_eq!(after.original, OriginalDisposition::Forward);
         assert!(after.outputs.is_empty());
+    }
+
+    #[test]
+    fn emergency_escape_replays_mapped_modifiers_then_releases_them() {
+        let mut engine = Engine::new([
+            KeyMapping {
+                from: LEFT_CONTROL,
+                to: KEY_A,
+            },
+            KeyMapping {
+                from: LEFT_SHIFT,
+                to: KEY_B,
+            },
+            KeyMapping {
+                from: LEFT_ALT,
+                to: KEY_C,
+            },
+        ])
+        .expect("modifier mappings should be valid");
+        for modifier in [LEFT_CONTROL, LEFT_SHIFT, LEFT_ALT] {
+            let result = engine
+                .process(event(DEVICE_ONE, modifier, PressState::Down, 0))
+                .expect("mapped modifier should be suppressed");
+            assert_eq!(result.original, OriginalDisposition::Suppress);
+        }
+
+        let emergency = engine
+            .process(event(DEVICE_ONE, ESCAPE_KEY, PressState::Down, 1))
+            .expect("emergency chord should be handled");
+        assert_eq!(emergency.original, OriginalDisposition::Forward);
+        for modifier in [LEFT_CONTROL, LEFT_SHIFT, LEFT_ALT] {
+            assert!(emergency.outputs.contains(&OutputKeyEvent {
+                key: modifier,
+                state: PressState::Down
+            }));
+        }
+        for mapped_output in [KEY_A, KEY_B, KEY_C] {
+            assert!(emergency.outputs.contains(&OutputKeyEvent {
+                key: mapped_output,
+                state: PressState::Up
+            }));
+        }
+
+        for modifier in [LEFT_CONTROL, LEFT_SHIFT, LEFT_ALT] {
+            let released = engine
+                .process(event(DEVICE_ONE, modifier, PressState::Up, 2))
+                .expect("replayed modifier should release");
+            assert_eq!(released.original, OriginalDisposition::Suppress);
+            assert_eq!(
+                released.outputs,
+                vec![OutputKeyEvent {
+                    key: modifier,
+                    state: PressState::Up
+                }]
+            );
+        }
     }
 
     #[test]
