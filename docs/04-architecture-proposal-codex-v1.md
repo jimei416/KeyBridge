@@ -4,7 +4,9 @@
 
 ## 1. 结论摘要
 
-建议采用 **Rust 常驻输入服务 + 按需启动的 Tauri 配置端 + 分平台输入适配器**。规则编译、按键状态机、上下文匹配、热重载与安全状态机放在共享 Rust 核心中，键鼠捕获和输出由三套原生适配器承担。配置窗口关闭后不保留 WebView。
+建议采用 **Rust 常驻输入服务 + 按需启动的 Tauri 配置端 + 分平台输入适配器**。规则编译、按键状态机、上下文匹配、热重载与安全状态机放在共享 Rust 核心中，键鼠捕获和输出由平台原生适配器承担。配置窗口关闭后不保留 WebView。
+
+**首版目标平台限定为 macOS 和 Windows。Linux 不纳入首版实现与验收**，待两端核心规则和恢复机制稳定后另行排期。首个可运行闭环从 macOS 开始，随后以相同 HID 键语义接入 Windows。Tauri 前端安排在至少一个平台后端和跨平台规则测试稳定后实施。
 
 建议先做三个短期技术验证，再承诺跨平台 v1 的功能边界。
 
@@ -46,7 +48,7 @@
         │
  Windows hooks / Raw Input
  macOS CGEventTap / IOHID
- Linux X11 / evdev + uinput
+ Linux（后续版本）
 ```
 
 推荐工作区拆分如下。
@@ -58,7 +60,7 @@
 | `keybridge-platform` | 平台能力接口及 feature flags，不暴露 OS 句柄给规则引擎 |
 | `keybridge-windows` | Windows 事件钩子、Raw Input 设备清单、进程上下文、输出 |
 | `keybridge-macos` | Quartz 事件 tap、IOHID 设备发现、系统权限和输出 |
-| `keybridge-linux` | X11 与 evdev/uinput 适配、udev 和 compositor 能力探测 |
+| `keybridge-linux` | 后续版本的 X11 与 evdev/uinput 适配，不属于首版 |
 | `keybridge-daemon` | 服务生命周期、托盘、IPC、配置文件监听和日志 |
 | `keybridge-ui` | Tauri 配置端，负责编辑和可视化，不直接持有输入设备 |
 
@@ -253,8 +255,8 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 
 | 阶段 | 工作内容 | 完成条件 |
 |---|---|---|
-| 0. 风险验证 | Windows hook + Raw Input 设备关联；macOS 鼠标/触控板滚轮分类；Linux Wayland evdev/uinput 权限、桌面行为与退出恢复 | 形成每平台支持矩阵、测量数据和明确的不可行项。未通过项不得进入“完整支持”承诺 |
-| 1. 输入闭环 | 规范事件模型、单键映射、修饰键、暂停/恢复、紧急逃生、设备热插拔 | 三个平台各完成一条真实输入到输出闭环，能安全退出和恢复 |
+| 0. 风险验证 | macOS EventTap 权限和重建；Windows Hook 同步拦截与超时风险；两端 keycode 映射、输出自识别和睡眠恢复 | 形成 macOS/Windows 支持矩阵、测量数据和不可行项。未通过项不得进入完整能力承诺 |
+| 1. 输入闭环 | 规范 HID 键语义、单键映射、暂停/恢复、紧急逃生、设备和服务生命周期清理 | macOS 与 Windows 分别完成真实输入到输出闭环。Windows Hook 被静默移除无法直接查询，健康状态必须如实表达此限制 |
 | 2. 核心规则 | Tap-Hold、layers、chords、序列、按键释放动作、app alias、配置校验和回滚 | 单元测试覆盖状态机边界，错误配置不改变现有快照 |
 | 3. 鼠标能力 | 侧键、滚轮反转/插值、横向滚动、drag-to-scroll | 每平台完成短按保留、死区、拖动抑制和中断恢复测试 |
 | 4. Tauri 配置端 | 虚拟设备图、组合录制、App 选择、源码双向编辑、托盘、调试器 | UI 重启不影响服务，配置同步冲突可见，调试信息不泄露文本 |
@@ -272,7 +274,7 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 | 生命周期 | 冷启动、自启、锁屏解锁、睡眠唤醒、USB/Bluetooth/2.4G 重连、多个 Profile 切换 |
 | Windows | 普通进程、管理员进程、UAC/安全桌面行为说明、不同完整性级别、Raw Input 游戏、全屏、多个 HID 设备及已知受保护游戏测试 |
 | macOS | Intel/Apple Silicon、内置触控板与多种外置鼠标、连续滚轮/刻度滚轮、辅助功能权限撤销、tap 自动禁用恢复 |
-| Linux | X11、GNOME Wayland、KDE Wayland、至少一个 wlroots compositor、设备 ACL、不支持 compositor 的降级、uinput 防回环 |
+| Linux（后续版本） | X11、GNOME Wayland、KDE Wayland、至少一个 wlroots compositor、设备 ACL、不支持 compositor 的降级、uinput 防回环 |
 | 性能 | 进程树 RSS、空闲 CPU、输入路径 p50/p95/p99、高回报率鼠标、事件队列溢出和滚轮插值期间 CPU |
 
 ## 12. 方案评审结论
@@ -280,13 +282,13 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 | 评审维度 | 方案判断 |
 |---|---|
 | 常驻资源 | 独立服务和按需 Tauri UI 是必要结构。10 MB 进程树 RSS 仍需分平台实测，尤其要包含托盘和恢复 helper |
-| 底层交互 | Windows 采用低级用户态 hook 与 Raw Input 辅助设备信息；macOS 采用 Quartz event tap 与 IOHID 设备发现；Linux 采用 X11 后端和 Wayland 下 evdev/uinput。三端能力并不等价 |
+| 底层交互 | 首版 Windows 采用低级用户态 hook，Raw Input 只作设备观察；macOS 采用 Quartz event tap 与 IOHID 设备发现。Linux 后端延期。两端能力并不等价 |
 | Windows 反作弊 | 无第三方内核过滤驱动、无目标进程注入、支持排除和退避。可降低风险，不能给出所有游戏零风险保证 |
 | 生命周期 | 事件驱动设备与电源通知、显式输出键集合、退出释放、配置校验与回滚。强杀进程恢复必须故障注入验证 |
 | 配置模型 | TOML + schema version + typed AST + `ArcSwap` 快照 + alias 映射。GUI 卡片和源码都操作相同模型 |
 | 迭代 | 先验证 Windows 设备级关联、macOS 滚轮来源、Wayland 权限，再做 UI。首个完整闭环可快速交付，PRD 全量范围需分阶段 |
 
-总体上，这一架构满足 Rust/Tauri 约束，并保留跨平台共用的规则模型。最主要的实现风险是系统公开 API 的设备身份粒度和输入拦截权限，而不是规则 DSL 或 GUI。建议将三个平台验证结果作为 v1 范围评审的输入。
+总体上，这一架构满足 Rust/Tauri 约束，并保留跨平台共用的规则模型。最主要的实现风险是系统公开 API 的设备身份粒度和输入拦截权限，而不是规则 DSL 或 GUI。首版只评审 macOS 与 Windows 的验证结果，Linux 另行立项。
 
 ## 13. 开源实现经验与首版验证项
 

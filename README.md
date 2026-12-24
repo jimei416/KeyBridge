@@ -1,6 +1,6 @@
 # KeyBridge
 
-KeyBridge 是一个使用 Rust 与 Tauri 构建的跨平台键盘和鼠标重映射项目，目标平台为 macOS、Windows 和 Linux。
+KeyBridge 是一个使用 Rust 与 Tauri 构建的跨平台键盘和鼠标重映射项目，当前首版目标平台为 macOS 和 Windows。Linux 计划在后续版本评估。
 
 ## 项目状态
 
