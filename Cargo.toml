@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/keybridge-model", "crates/keybridge-engine", "crates/keybridge-macos", "crates/keybridge-windows"]
+members = [
+    "crates/keybridge-model",
+    "crates/keybridge-engine",
+    "crates/keybridge-config",
+    "crates/keybridge-macos",
+    "crates/keybridge-windows",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,15 @@
+[package]
+name = "keybridge-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+keybridge-engine = { path = "../keybridge-engine" }
+keybridge-model = { path = "../keybridge-model" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[lints]
+workspace = true
