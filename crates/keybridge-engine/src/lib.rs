@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
 
@@ -70,6 +70,14 @@ struct PhysicalKey {
     key: KeyCode,
 }
 
+const ESCAPE_KEY: KeyCode = KeyCode(0x29);
+const LEFT_CONTROL: KeyCode = KeyCode(0xe0);
+const RIGHT_CONTROL: KeyCode = KeyCode(0xe4);
+const LEFT_SHIFT: KeyCode = KeyCode(0xe1);
+const RIGHT_SHIFT: KeyCode = KeyCode(0xe5);
+const LEFT_ALT: KeyCode = KeyCode(0xe2);
+const RIGHT_ALT: KeyCode = KeyCode(0xe6);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingTapHold {
     tap: KeyCode,
@@ -89,6 +97,7 @@ pub struct Engine {
     active_mappings: HashMap<PhysicalKey, KeyCode>,
     pending_tap_holds: HashMap<PhysicalKey, PendingTapHold>,
     output_holders: HashMap<KeyCode, usize>,
+    observed_down: HashSet<PhysicalKey>,
     paused: bool,
 }
 
@@ -115,6 +124,7 @@ impl Engine {
             active_mappings: HashMap::new(),
             pending_tap_holds: HashMap::new(),
             output_holders: HashMap::new(),
+            observed_down: HashSet::new(),
             paused: false,
         })
     }
@@ -131,6 +141,21 @@ impl Engine {
             device: event.device,
             key,
         };
+        match event.state {
+            PressState::Down => {
+                self.observed_down.insert(physical_key);
+            }
+            PressState::Up => {
+                self.observed_down.remove(&physical_key);
+            }
+        }
+        if event.state == PressState::Down && self.is_emergency_escape(physical_key) {
+            let outputs = self.pause().outputs;
+            return Ok(ProcessResult {
+                original: OriginalDisposition::Forward,
+                outputs,
+            });
+        }
         let mut result = self.expire_until(event.timestamp_ns)?;
 
         if event.state == PressState::Down {
@@ -165,6 +190,7 @@ impl Engine {
     /// events before disabling their platform capture backend.
     pub fn pause(&mut self) -> ReleaseResult {
         self.paused = true;
+        self.observed_down.clear();
         self.release_all()
     }
 
@@ -175,6 +201,22 @@ impl Engine {
 
     pub fn is_paused(&self) -> bool {
         self.paused
+    }
+
+    fn is_emergency_escape(&self, escape: PhysicalKey) -> bool {
+        if escape.key != ESCAPE_KEY {
+            return false;
+        }
+        let is_down = |key| {
+            self.observed_down.contains(&PhysicalKey {
+                device: escape.device,
+                key,
+            })
+        };
+        let control_down = is_down(LEFT_CONTROL) || is_down(RIGHT_CONTROL);
+        let shift_down = is_down(LEFT_SHIFT) || is_down(RIGHT_SHIFT);
+        let alt_down = is_down(LEFT_ALT) || is_down(RIGHT_ALT);
+        control_down && shift_down && alt_down
     }
 
     /// Returns whether this engine contains rules that require a timer source.
@@ -197,6 +239,8 @@ impl Engine {
     /// Pending Tap-Hold entries are discarded without emitting their tap action
     /// because device removal cannot be treated as an intentional short press.
     pub fn release_device(&mut self, device: DeviceId) -> ReleaseResult {
+        self.observed_down
+            .retain(|physical_key| physical_key.device != device);
         self.pending_tap_holds
             .retain(|physical_key, _| physical_key.device != device);
         let physical_keys: Vec<_> = self
@@ -240,6 +284,7 @@ impl Engine {
         self.active_mappings.clear();
         self.pending_tap_holds.clear();
         self.output_holders.clear();
+        self.observed_down.clear();
         ReleaseResult { outputs }
     }
 
@@ -781,6 +826,47 @@ mod tests {
                 state: PressState::Down
             }]
         );
+    }
+
+    #[test]
+    fn emergency_escape_pauses_before_user_rules_and_releases_outputs() {
+        let mut engine = Engine::new([
+            KeyMapping {
+                from: KEY_A,
+                to: KEY_B,
+            },
+            KeyMapping {
+                from: ESCAPE_KEY,
+                to: KEY_C,
+            },
+        ])
+        .expect("mapping should be valid");
+        engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 0))
+            .expect("held output should be created");
+        for modifier in [LEFT_CONTROL, RIGHT_SHIFT, LEFT_ALT] {
+            engine
+                .process(event(DEVICE_ONE, modifier, PressState::Down, 1))
+                .expect("modifier should be observed");
+        }
+
+        let emergency = engine
+            .process(event(DEVICE_ONE, ESCAPE_KEY, PressState::Down, 2))
+            .expect("emergency input should be handled");
+        assert!(engine.is_paused());
+        assert_eq!(emergency.original, OriginalDisposition::Forward);
+        assert_eq!(
+            emergency.outputs,
+            vec![OutputKeyEvent {
+                key: KEY_B,
+                state: PressState::Up
+            }]
+        );
+        let after = engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 3))
+            .expect("paused input should pass through");
+        assert_eq!(after.original, OriginalDisposition::Forward);
+        assert!(after.outputs.is_empty());
     }
 
     #[test]
