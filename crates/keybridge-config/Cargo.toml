@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+arc-swap = "1"
 keybridge-engine = { path = "../keybridge-engine" }
 keybridge-model = { path = "../keybridge-model" }
 serde = { version = "1", features = ["derive"] }

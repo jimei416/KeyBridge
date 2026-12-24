@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
 use keybridge_engine::{Engine, KeyMapping, KeyRule, MappingAction, TapHoldMapping};
 use keybridge_model::KeyCode;
 use serde::Deserialize;
@@ -16,6 +19,33 @@ pub struct CompiledConfig {
     pub schema_version: u32,
     pub profile: String,
     pub engine: Engine,
+}
+
+/// Publishes complete, already-validated configuration snapshots.
+///
+/// Readers only clone an [`Arc`] and never wait for parsing, file I/O, or a
+/// writer lock. A failed reload returns its validation error and leaves the
+/// previous snapshot untouched.
+pub struct ConfigStore {
+    current: ArcSwap<CompiledConfig>,
+}
+
+impl ConfigStore {
+    pub fn new(initial: CompiledConfig) -> Self {
+        Self {
+            current: ArcSwap::from_pointee(initial),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<CompiledConfig> {
+        self.current.load_full()
+    }
+
+    pub fn reload_toml(&self, source: &str) -> Result<Arc<CompiledConfig>, ConfigError> {
+        let compiled = Arc::new(compile_toml(source)?);
+        self.current.store(Arc::clone(&compiled));
+        Ok(compiled)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -137,6 +167,8 @@ pub fn key_mapping(from: u16, to: u16) -> Result<KeyMapping, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
         ActionDocument, CURRENT_SCHEMA_VERSION, ConfigDocument, ConfigError, compile_toml,
     };
@@ -251,5 +283,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn invalid_reload_keeps_the_previous_snapshot() {
+        let initial =
+            compile_toml(&basic_config("{ type = \"key\", to = 5 }")).expect("initial config");
+        let store = super::ConfigStore::new(initial);
+        let before = store.snapshot();
+        let result = store.reload_toml("schema_version = [");
+        assert!(matches!(result, Err(ConfigError::Parse(_))));
+        let after = store.snapshot();
+        assert_eq!(before.profile, after.profile);
+        assert_eq!(Arc::as_ptr(&before), Arc::as_ptr(&after));
+    }
+
+    #[test]
+    fn valid_reload_publishes_a_complete_new_snapshot() {
+        let initial =
+            compile_toml(&basic_config("{ type = \"key\", to = 5 }")).expect("initial config");
+        let store = super::ConfigStore::new(initial);
+        let updated_source = basic_config("{ type = \"key\", to = 6 }");
+        let updated = store.reload_toml(&updated_source).expect("reload config");
+        assert_eq!(Arc::as_ptr(&updated), Arc::as_ptr(&store.snapshot()));
+        assert_eq!(updated.profile, "default");
     }
 }
