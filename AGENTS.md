@@ -20,6 +20,7 @@
 - 每完成一个独立功能模块、bug 修复、文档更新或其他可审查改动，都要单独创建一次 Git commit。
 - 一个 commit 只包含一个逻辑目的。不要把无关清理、功能和修复混在一起，不要使用含糊的 `update`、`fix stuff` 等提交说明。
 - 使用 Conventional Commits 前缀，例如 `feat(engine): ...`、`fix(config): ...`、`docs: ...`、`chore: ...`。说明要准确简短，面向仓库维护者。
+- Rust 改动提交前运行 `cargo fmt --all -- --check`、`cargo test --workspace` 和 `cargo clippy --workspace --all-targets -- -D warnings`。平台专属代码在当前系统无法执行时，明确注明未运行的目标平台检查。
 - 提交前查看 `git diff --check`、`git status` 和相关测试结果。测试失败或未运行时不得声称通过，优先修复后再提交。
 - 只暂存当前逻辑单元的文件。不要擅自 amend、rebase、squash 已完成提交，也不要提交构建产物、密钥、用户配置或临时文件。
 - 每次工作结束时检查仓库没有未解释的修改，并在交付说明中列出 commit hash、测试结果和仍存在的限制。
