@@ -13,9 +13,10 @@ KeyBridge 是一个使用 Rust 与 Tauri 构建的跨平台键盘和鼠标重映
 
 ## 开发
 
-安装 Rust stable 后，在仓库根目录运行：
+安装 Rust stable 后，在仓库根目录运行。若当前 shell 找不到 Cargo，先加载 rustup 环境：
 
 ```sh
+source "$HOME/.cargo/env"
 cargo test --workspace
 ```
 
