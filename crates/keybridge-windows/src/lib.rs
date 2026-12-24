@@ -192,9 +192,8 @@ mod platform {
                                 unsafe { PostQuitMessage(0) };
                                 return;
                             }
-                            if !update_tap_hold_timer(hook_state)
-                                && !force_pending_holds(hook_state)
-                            {
+                            if !update_tap_hold_timer(hook_state) {
+                                release_engine_outputs(&mut hook_state.engine);
                                 stop_timer(hook_state);
                                 unsafe { PostQuitMessage(0) };
                             }
@@ -279,7 +278,8 @@ mod platform {
                 return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
             }
 
-            if !update_tap_hold_timer(hook_state) && !force_pending_holds(hook_state) {
+            if !update_tap_hold_timer(hook_state) {
+                release_engine_outputs(&mut hook_state.engine);
                 stop_timer(hook_state);
                 unsafe { PostQuitMessage(0) };
                 return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
@@ -322,14 +322,6 @@ mod platform {
         if let Some(timer_id) = state.timer_id.take() {
             unsafe { KillTimer(null_mut(), timer_id) };
         }
-    }
-
-    fn force_pending_holds(state: &mut HookState) -> bool {
-        let Ok(result) = state.engine.tick(u64::MAX) else {
-            release_engine_outputs(&mut state.engine);
-            return false;
-        };
-        send_outputs(&mut state.engine, result.outputs)
     }
 
     fn send_outputs(engine: &mut Engine, outputs: Vec<keybridge_model::OutputKeyEvent>) -> bool {
