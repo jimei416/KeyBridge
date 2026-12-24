@@ -1,0 +1,17 @@
+[package]
+name = "keybridge-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+keybridge-engine = { path = "../keybridge-engine" }
+keybridge-model = { path = "../keybridge-model" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-graphics = "0.25"
+
+[lints]
+workspace = true
