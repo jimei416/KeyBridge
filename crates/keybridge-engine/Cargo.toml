@@ -1,0 +1,12 @@
+[package]
+name = "keybridge-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+keybridge-model = { path = "../keybridge-model" }
+
+[lints]
+workspace = true
