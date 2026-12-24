@@ -7,7 +7,57 @@
 
 #[cfg(not(target_os = "macos"))]
 use keybridge_engine::Engine;
+#[cfg(any(target_os = "macos", test))]
+use std::collections::HashSet;
+
 use keybridge_model::KeyCode;
+#[cfg(any(target_os = "macos", test))]
+use keybridge_model::{OutputKeyEvent, PressState};
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct OutputTracker {
+    held: HashSet<KeyCode>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl OutputTracker {
+    fn emit(
+        &mut self,
+        outputs: impl IntoIterator<Item = OutputKeyEvent>,
+        mut post: impl FnMut(OutputKeyEvent) -> bool,
+    ) -> bool {
+        for output in outputs {
+            if !post(output) {
+                return false;
+            }
+            match output.state {
+                PressState::Down => {
+                    self.held.insert(output.key);
+                }
+                PressState::Up => {
+                    self.held.remove(&output.key);
+                }
+            }
+        }
+        true
+    }
+
+    fn release_all(&mut self, mut post: impl FnMut(OutputKeyEvent) -> bool) -> bool {
+        let mut succeeded = true;
+        for key in self.held.iter().copied().collect::<Vec<_>>() {
+            if post(OutputKeyEvent {
+                key,
+                state: PressState::Up,
+            }) {
+                self.held.remove(&key);
+            } else {
+                succeeded = false;
+            }
+        }
+        succeeded
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacBackendError {
@@ -47,7 +97,7 @@ mod platform {
 
     use super::{MacBackendError, hid_to_mac_keycode, mac_keycode_to_hid};
     use keybridge_engine::{Engine, OriginalDisposition};
-    use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, PressState};
+    use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
 
     const DEVICE_ID: DeviceId = DeviceId(0);
     const INJECTED_EVENT_TAG: i64 = 0x4B_4252_4944_4745;
@@ -98,6 +148,10 @@ mod platform {
     }
 
     impl MacKeyboardThread {
+        pub fn is_finished(&self) -> bool {
+            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+
         pub fn stop(mut self) -> Result<(), MacBackendError> {
             self.request_stop();
             self.join()
@@ -146,6 +200,7 @@ mod platform {
         let run_loop = CFRunLoop::get_current();
         let context = Box::new(TimerContext {
             engine: RefCell::new(backend.engine),
+            output_tracker: RefCell::new(super::OutputTracker::default()),
             source,
             origin: Instant::now(),
             run_loop: run_loop.clone(),
@@ -192,7 +247,13 @@ mod platform {
                         event_type,
                         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
                     ) {
-                        release_engine_outputs(engine_ref, source_for_callback, proxy, true);
+                        release_engine_outputs(
+                            engine_ref,
+                            &context_ref.output_tracker,
+                            source_for_callback,
+                            proxy,
+                            true,
+                        );
                         disabled_for_callback.store(true, Ordering::Release);
                         stop_run_loop.stop();
                         return CallbackResult::Keep;
@@ -234,14 +295,25 @@ mod platform {
                         Ok(result) => result,
                         Err(_) => {
                             let releases = engine_state.release_all().outputs;
-                            for release in releases {
-                                let _ = post_key_event(
-                                    source_for_callback,
-                                    proxy,
-                                    release.key,
-                                    release.state,
-                                    true,
-                                );
+                            if let Ok(mut tracker) = context_ref.output_tracker.try_borrow_mut() {
+                                let _ = tracker.emit(releases, |output| {
+                                    post_key_event(
+                                        source_for_callback,
+                                        proxy,
+                                        output.key,
+                                        output.state,
+                                        true,
+                                    )
+                                });
+                                let _ = tracker.release_all(|output| {
+                                    post_key_event(
+                                        source_for_callback,
+                                        proxy,
+                                        output.key,
+                                        output.state,
+                                        true,
+                                    )
+                                });
                             }
                             fatal_for_callback.store(true, Ordering::Release);
                             stop_run_loop.stop();
@@ -249,41 +321,37 @@ mod platform {
                         }
                     };
 
-                    let mut output_failed = false;
-                    for output in result.outputs {
-                        if !post_key_event(
-                            source_for_callback,
-                            proxy,
-                            output.key,
-                            output.state,
-                            false,
-                        ) {
-                            output_failed = true;
-                            break;
-                        }
-                    }
-                    if output_failed {
-                        let releases = engine_state.release_all().outputs;
-                        for release in releases {
-                            let _ = post_key_event(
-                                source_for_callback,
-                                proxy,
-                                release.key,
-                                release.state,
-                                true,
-                            );
-                        }
+                    let disposition = result.original;
+                    let Ok(mut output_tracker) = context_ref.output_tracker.try_borrow_mut() else {
+                        let _ = engine_state.release_all();
                         fatal_for_callback.store(true, Ordering::Release);
                         stop_run_loop.stop();
-                        return CallbackResult::Keep;
+                        return callback_result(disposition);
+                    };
+                    let output_ok = emit_engine_outputs(
+                        &mut engine_state,
+                        &mut output_tracker,
+                        result.outputs,
+                        |output| {
+                            post_key_event(
+                                source_for_callback,
+                                proxy,
+                                output.key,
+                                output.state,
+                                false,
+                            )
+                        },
+                    );
+                    drop(output_tracker);
+                    if !output_ok {
+                        fatal_for_callback.store(true, Ordering::Release);
+                        stop_run_loop.stop();
+                        return callback_result(disposition);
                     }
                     drop(engine_state);
                     update_tap_timer(timer_ptr, context_ref);
 
-                    match result.original {
-                        OriginalDisposition::Forward => CallbackResult::Keep,
-                        OriginalDisposition::Suppress => CallbackResult::Drop,
-                    }
+                    callback_result(disposition)
                 },
                 || {
                     if let Some(ready_sender) = ready_sender.take() {
@@ -297,6 +365,7 @@ mod platform {
                     }
                     release_engine_outputs(
                         &context.engine,
+                        &context.output_tracker,
                         &context.source,
                         std::ptr::null(),
                         true,
@@ -322,7 +391,13 @@ mod platform {
                 update_tap_timer(timer.as_concrete_TypeRef() as usize, &context);
             }
             if stop_requested.load(Ordering::Acquire) {
-                release_engine_outputs(&context.engine, &context.source, std::ptr::null(), true);
+                release_engine_outputs(
+                    &context.engine,
+                    &context.output_tracker,
+                    &context.source,
+                    std::ptr::null(),
+                    true,
+                );
                 if let Some(timer) = timer.as_ref() {
                     unsafe {
                         core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
@@ -333,7 +408,13 @@ mod platform {
                 return Ok(());
             }
             if context.fatal.load(Ordering::Acquire) {
-                release_engine_outputs(&context.engine, &context.source, std::ptr::null(), true);
+                release_engine_outputs(
+                    &context.engine,
+                    &context.output_tracker,
+                    &context.source,
+                    std::ptr::null(),
+                    true,
+                );
                 if let Some(timer) = timer.as_ref() {
                     unsafe {
                         core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
@@ -358,6 +439,7 @@ mod platform {
 
     struct TimerContext {
         engine: RefCell<Engine>,
+        output_tracker: RefCell<super::OutputTracker>,
         source: CGEventSource,
         origin: Instant,
         run_loop: CFRunLoop,
@@ -416,43 +498,40 @@ mod platform {
         let result = match engine.tick(now_ns) {
             Ok(result) => result,
             Err(_) => {
-                let releases = engine.release_all().outputs;
-                for release in releases {
-                    let _ = post_key_event(
-                        &context.source,
-                        std::ptr::null(),
-                        release.key,
-                        release.state,
-                        true,
-                    );
-                }
+                let _ = engine.release_all();
+                release_engine_outputs(
+                    &context.engine,
+                    &context.output_tracker,
+                    &context.source,
+                    std::ptr::null(),
+                    true,
+                );
                 context.fatal.store(true, Ordering::Release);
                 context.run_loop.stop();
                 return;
             }
         };
-        for output in result.outputs {
-            if !post_key_event(
-                &context.source,
-                std::ptr::null(),
-                output.key,
-                output.state,
-                true,
-            ) {
-                let releases = engine.release_all().outputs;
-                for release in releases {
-                    let _ = post_key_event(
-                        &context.source,
-                        std::ptr::null(),
-                        release.key,
-                        release.state,
-                        true,
-                    );
-                }
-                context.fatal.store(true, Ordering::Release);
-                context.run_loop.stop();
-                return;
-            }
+        let Ok(mut output_tracker) = context.output_tracker.try_borrow_mut() else {
+            let _ = engine.release_all();
+            context.fatal.store(true, Ordering::Release);
+            context.run_loop.stop();
+            return;
+        };
+        let output_ok =
+            emit_engine_outputs(&mut engine, &mut output_tracker, result.outputs, |output| {
+                post_key_event(
+                    &context.source,
+                    std::ptr::null(),
+                    output.key,
+                    output.state,
+                    true,
+                )
+            });
+        drop(output_tracker);
+        if !output_ok {
+            context.fatal.store(true, Ordering::Release);
+            context.run_loop.stop();
+            return;
         }
         drop(engine);
         update_tap_timer(timer as usize, context);
@@ -471,16 +550,45 @@ mod platform {
 
     fn release_engine_outputs(
         engine: &RefCell<Engine>,
+        output_tracker: &RefCell<super::OutputTracker>,
         source: &CGEventSource,
         proxy: core_graphics::event::CGEventTapProxy,
         use_session_post: bool,
     ) {
-        let Ok(mut engine) = engine.try_borrow_mut() else {
+        let Ok(mut tracker) = output_tracker.try_borrow_mut() else {
             return;
         };
+        let releases = match engine.try_borrow_mut() {
+            Ok(mut engine) => engine.release_all().outputs,
+            Err(_) => Vec::new(),
+        };
+        let _ = tracker.emit(releases, |output| {
+            post_key_event(source, proxy, output.key, output.state, use_session_post)
+        });
+        let _ = tracker.release_all(|output| {
+            post_key_event(source, proxy, output.key, output.state, use_session_post)
+        });
+    }
+
+    fn emit_engine_outputs(
+        engine: &mut Engine,
+        tracker: &mut super::OutputTracker,
+        outputs: Vec<OutputKeyEvent>,
+        mut post: impl FnMut(OutputKeyEvent) -> bool,
+    ) -> bool {
+        if tracker.emit(outputs, &mut post) {
+            return true;
+        }
         let releases = engine.release_all().outputs;
-        for release in releases {
-            let _ = post_key_event(source, proxy, release.key, release.state, use_session_post);
+        let _ = tracker.emit(releases, &mut post);
+        let _ = tracker.release_all(post);
+        false
+    }
+
+    fn callback_result(disposition: OriginalDisposition) -> CallbackResult {
+        match disposition {
+            OriginalDisposition::Forward => CallbackResult::Keep,
+            OriginalDisposition::Suppress => CallbackResult::Drop,
         }
     }
 
@@ -651,6 +759,35 @@ pub fn hid_to_mac_keycode(key: KeyCode) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_releases_a_tap_when_its_key_up_injection_fails() {
+        let mut tracker = OutputTracker::default();
+        let tap = [
+            OutputKeyEvent {
+                key: KeyCode(0x29),
+                state: PressState::Down,
+            },
+            OutputKeyEvent {
+                key: KeyCode(0x29),
+                state: PressState::Up,
+            },
+        ];
+        let emitted = tracker.emit(tap, |event| event.state == PressState::Down);
+        assert!(!emitted);
+        let mut releases = Vec::new();
+        assert!(tracker.release_all(|event| {
+            releases.push(event);
+            true
+        }));
+        assert_eq!(
+            releases,
+            vec![OutputKeyEvent {
+                key: KeyCode(0x29),
+                state: PressState::Up
+            }]
+        );
+    }
 
     #[test]
     fn translates_common_macos_keys_to_hid() {

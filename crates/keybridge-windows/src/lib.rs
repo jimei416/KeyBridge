@@ -9,7 +9,57 @@
 
 #[cfg(not(target_os = "windows"))]
 use keybridge_engine::Engine;
+#[cfg(any(target_os = "windows", test))]
+use std::collections::HashSet;
+
 use keybridge_model::KeyCode;
+#[cfg(any(target_os = "windows", test))]
+use keybridge_model::{OutputKeyEvent, PressState};
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Default)]
+struct OutputTracker {
+    held: HashSet<KeyCode>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl OutputTracker {
+    fn emit(
+        &mut self,
+        outputs: impl IntoIterator<Item = OutputKeyEvent>,
+        mut post: impl FnMut(OutputKeyEvent) -> bool,
+    ) -> bool {
+        for output in outputs {
+            if !post(output) {
+                return false;
+            }
+            match output.state {
+                PressState::Down => {
+                    self.held.insert(output.key);
+                }
+                PressState::Up => {
+                    self.held.remove(&output.key);
+                }
+            }
+        }
+        true
+    }
+
+    fn release_all(&mut self, mut post: impl FnMut(OutputKeyEvent) -> bool) -> bool {
+        let mut succeeded = true;
+        for key in self.held.iter().copied().collect::<Vec<_>>() {
+            if post(OutputKeyEvent {
+                key,
+                state: PressState::Up,
+            }) {
+                self.held.remove(&key);
+            } else {
+                succeeded = false;
+            }
+        }
+        succeeded
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowsBackendError {
@@ -31,7 +81,7 @@ mod platform {
     };
 
     use keybridge_engine::{Engine, OriginalDisposition};
-    use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, PressState};
+    use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
         UI::{
@@ -58,6 +108,7 @@ mod platform {
         device: DeviceId,
         origin: Instant,
         timer_id: Option<usize>,
+        output_tracker: super::OutputTracker,
     }
 
     thread_local! {
@@ -104,6 +155,10 @@ mod platform {
     }
 
     impl WindowsKeyboardThread {
+        pub fn is_finished(&self) -> bool {
+            self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+
         pub fn stop(mut self) -> Result<(), WindowsBackendError> {
             let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
             if posted == 0 {
@@ -143,6 +198,7 @@ mod platform {
                 device: backend.device,
                 origin: Instant::now(),
                 timer_id: None,
+                output_tracker: super::OutputTracker::default(),
             });
         });
 
@@ -188,19 +244,30 @@ mod platform {
                         .unwrap_or(u64::MAX);
                     match hook_state.engine.tick(now_ns) {
                         Ok(result) => {
-                            if !send_outputs(&mut hook_state.engine, result.outputs) {
+                            if !send_outputs(
+                                &mut hook_state.engine,
+                                &mut hook_state.output_tracker,
+                                result.outputs,
+                            ) {
                                 unsafe { PostQuitMessage(0) };
                                 return;
                             }
                             if !update_tap_hold_timer(hook_state) {
-                                release_engine_outputs(&mut hook_state.engine);
+                                release_engine_outputs(
+                                    &mut hook_state.engine,
+                                    &mut hook_state.output_tracker,
+                                );
                                 stop_timer(hook_state);
                                 unsafe { PostQuitMessage(0) };
                             }
                         }
                         Err(_) => {
-                            release_engine_outputs(&mut hook_state.engine);
+                            release_engine_outputs(
+                                &mut hook_state.engine,
+                                &mut hook_state.output_tracker,
+                            );
                             stop_timer(hook_state);
+                            unsafe { PostQuitMessage(0) };
                         }
                     }
                 });
@@ -218,9 +285,9 @@ mod platform {
             }
         });
         unsafe { UnhookWindowsHookEx(hook) };
-        let engine = HOOK_STATE.with(|state| state.borrow_mut().take().map(|state| state.engine));
-        if let Some(mut engine) = engine {
-            release_engine_outputs(&mut engine);
+        let state = HOOK_STATE.with(|state| state.borrow_mut().take());
+        if let Some(mut state) = state {
+            release_engine_outputs(&mut state.engine, &mut state.output_tracker);
         }
         loop_result
     }
@@ -265,32 +332,46 @@ mod platform {
             let result = match hook_state.engine.process(event) {
                 Ok(result) => result,
                 Err(_) => {
-                    release_engine_outputs(&mut hook_state.engine);
+                    release_engine_outputs(&mut hook_state.engine, &mut hook_state.output_tracker);
                     stop_timer(hook_state);
                     unsafe { PostQuitMessage(0) };
                     return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
                 }
             };
+            let disposition = result.original;
 
-            if !send_outputs(&mut hook_state.engine, result.outputs) {
+            if !send_outputs(
+                &mut hook_state.engine,
+                &mut hook_state.output_tracker,
+                result.outputs,
+            ) {
                 stop_timer(hook_state);
                 unsafe { PostQuitMessage(0) };
-                return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+                return callback_result(disposition, code, wparam, lparam);
             }
 
             if !update_tap_hold_timer(hook_state) {
-                release_engine_outputs(&mut hook_state.engine);
+                release_engine_outputs(&mut hook_state.engine, &mut hook_state.output_tracker);
                 stop_timer(hook_state);
                 unsafe { PostQuitMessage(0) };
-                return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
+                return callback_result(disposition, code, wparam, lparam);
             }
-            match result.original {
-                OriginalDisposition::Forward => unsafe {
-                    CallNextHookEx(null_mut(), code, wparam, lparam)
-                },
-                OriginalDisposition::Suppress => 1,
-            }
+            callback_result(disposition, code, wparam, lparam)
         })
+    }
+
+    fn callback_result(
+        disposition: OriginalDisposition,
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match disposition {
+            OriginalDisposition::Forward => unsafe {
+                CallNextHookEx(null_mut(), code, wparam, lparam)
+            },
+            OriginalDisposition::Suppress => 1,
+        }
     }
 
     fn update_tap_hold_timer(state: &mut HookState) -> bool {
@@ -324,20 +405,23 @@ mod platform {
         }
     }
 
-    fn send_outputs(engine: &mut Engine, outputs: Vec<keybridge_model::OutputKeyEvent>) -> bool {
-        for output in outputs {
-            if !send_key(output.key, output.state) {
-                release_engine_outputs(engine);
-                return false;
-            }
+    fn send_outputs(
+        engine: &mut Engine,
+        tracker: &mut super::OutputTracker,
+        outputs: Vec<OutputKeyEvent>,
+    ) -> bool {
+        if tracker.emit(outputs, |output| send_key(output.key, output.state)) {
+            return true;
         }
-        true
+        release_engine_outputs(engine, tracker);
+        false
     }
 
-    fn release_engine_outputs(engine: &mut Engine) {
+    fn release_engine_outputs(engine: &mut Engine, tracker: &mut super::OutputTracker) {
         for release in engine.release_all().outputs {
-            let _ = send_key(release.key, release.state);
+            let _ = tracker.emit([release], |output| send_key(output.key, output.state));
         }
+        let _ = tracker.release_all(|output| send_key(output.key, output.state));
     }
 
     fn send_key(key: KeyCode, state: PressState) -> bool {
@@ -528,8 +612,8 @@ fn timer_delay_ms(remaining_ns: u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{hid_to_scan_code, scan_code_to_hid, timer_delay_ms};
-    use keybridge_model::KeyCode;
+    use super::{OutputTracker, hid_to_scan_code, scan_code_to_hid, timer_delay_ms};
+    use keybridge_model::{KeyCode, OutputKeyEvent, PressState};
 
     #[test]
     fn common_scan_codes_round_trip() {
@@ -585,5 +669,34 @@ mod tests {
         assert_eq!(timer_delay_ms(10_000_000), 10);
         assert_eq!(timer_delay_ms(10_000_001), 11);
         assert_eq!(timer_delay_ms(u64::MAX), 0x7fff_ffff);
+    }
+
+    #[test]
+    fn tracker_releases_a_tap_when_its_key_up_injection_fails() {
+        let mut tracker = OutputTracker::default();
+        let tap = [
+            OutputKeyEvent {
+                key: KeyCode(0x29),
+                state: PressState::Down,
+            },
+            OutputKeyEvent {
+                key: KeyCode(0x29),
+                state: PressState::Up,
+            },
+        ];
+        let emitted = tracker.emit(tap, |event| event.state == PressState::Down);
+        assert!(!emitted);
+        let mut releases = Vec::new();
+        assert!(tracker.release_all(|event| {
+            releases.push(event);
+            true
+        }));
+        assert_eq!(
+            releases,
+            vec![OutputKeyEvent {
+                key: KeyCode(0x29),
+                state: PressState::Up
+            }]
+        );
     }
 }
