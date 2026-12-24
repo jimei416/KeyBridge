@@ -89,6 +89,7 @@ pub struct Engine {
     active_mappings: HashMap<PhysicalKey, KeyCode>,
     pending_tap_holds: HashMap<PhysicalKey, PendingTapHold>,
     output_holders: HashMap<KeyCode, usize>,
+    paused: bool,
 }
 
 impl Engine {
@@ -114,10 +115,14 @@ impl Engine {
             active_mappings: HashMap::new(),
             pending_tap_holds: HashMap::new(),
             output_holders: HashMap::new(),
+            paused: false,
         })
     }
 
     pub fn process(&mut self, event: InputEvent) -> Result<ProcessResult, EngineStateError> {
+        if self.paused {
+            return Ok(forward_original());
+        }
         let InputCode::Key(key) = event.input else {
             return Ok(forward_original());
         };
@@ -145,7 +150,31 @@ impl Engine {
 
     /// Resolves all Tap-Hold entries whose deadline has passed.
     pub fn tick(&mut self, timestamp_ns: u64) -> Result<ProcessResult, EngineStateError> {
+        if self.paused {
+            return Ok(ProcessResult {
+                original: OriginalDisposition::Forward,
+                outputs: Vec::new(),
+            });
+        }
         self.expire_until(timestamp_ns)
+    }
+
+    /// Pauses mapping and releases every output currently held by the engine.
+    ///
+    /// The operation is idempotent. Callers should emit the returned key-up
+    /// events before disabling their platform capture backend.
+    pub fn pause(&mut self) -> ReleaseResult {
+        self.paused = true;
+        self.release_all()
+    }
+
+    /// Resumes mapping after a complete configuration or lifecycle check.
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
     }
 
     /// Returns whether this engine contains rules that require a timer source.
@@ -713,6 +742,45 @@ mod tests {
                 .all(|event| event.state == PressState::Up)
         );
         assert_eq!(next_up.original, OriginalDisposition::Forward);
+    }
+
+    #[test]
+    fn pause_releases_held_outputs_and_forwards_until_resumed() {
+        let mut engine = Engine::new([KeyMapping {
+            from: KEY_A,
+            to: KEY_B,
+        }])
+        .expect("mapping should be valid");
+        let down = event(DEVICE_ONE, KEY_A, PressState::Down, 0);
+        assert_eq!(engine.process(down).expect("down").outputs.len(), 1);
+
+        let released = engine.pause();
+        assert_eq!(
+            released.outputs,
+            vec![OutputKeyEvent {
+                key: KEY_B,
+                state: PressState::Up
+            }]
+        );
+        assert!(engine.is_paused());
+        let paused_down = engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 1))
+            .expect("paused input");
+        assert_eq!(paused_down.original, OriginalDisposition::Forward);
+        assert!(paused_down.outputs.is_empty());
+
+        engine.resume();
+        let resumed_down = engine
+            .process(event(DEVICE_ONE, KEY_A, PressState::Down, 2))
+            .expect("resumed input");
+        assert_eq!(resumed_down.original, OriginalDisposition::Suppress);
+        assert_eq!(
+            resumed_down.outputs,
+            vec![OutputKeyEvent {
+                key: KEY_B,
+                state: PressState::Down
+            }]
+        );
     }
 
     #[test]
