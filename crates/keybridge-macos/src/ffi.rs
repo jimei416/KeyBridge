@@ -52,6 +52,7 @@ pub type IOHIDDeviceCallback =
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    pub fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     pub fn CGPreflightListenEventAccess() -> bool;
     pub fn CGPreflightPostEventAccess() -> bool;
     pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);

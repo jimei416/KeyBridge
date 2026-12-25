@@ -1,7 +1,6 @@
 //! macOS keyboard backend built around a synchronous Core Graphics event tap.
 //!
-//! The callback makes the keep/drop decision synchronously with zero locks or
-//! allocations on the normal keystroke path. Power recovery, HID keyboard
+//! The callback makes the keep/drop decision synchronously on the tap thread. Power recovery, HID keyboard
 //! enumeration, permission preflight, and health transitions run on the owning
 //! run loop outside the hot path.
 
@@ -89,7 +88,7 @@ mod platform {
         lifecycle::{LifecycleDecision, MacLifecycleMachine},
         mac_keycode_to_hid,
     };
-    use keybridge_engine::{Engine, OriginalDisposition};
+    use keybridge_engine::{Engine, ModifierKeys, OriginalDisposition};
     use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
 
     use super::caps_lock::CapsLockGuard;
@@ -143,7 +142,7 @@ mod platform {
             BackoffPolicy::DEFAULT,
             Instant::now(),
         ));
-        let event_tap = ActiveTap::create(&run_loop, Arc::clone(&health), |_, _, _| {
+        let event_tap = ActiveTap::create(&run_loop, Arc::clone(&health), false, |_, _, _| {
             CallbackResult::Keep
         });
         let event_tap_ok = event_tap.is_ok();
@@ -258,6 +257,7 @@ mod platform {
         fn create(
             run_loop: &CFRunLoop,
             health: Arc<MacHealthTracker>,
+            modifiers: bool,
             callback: impl Fn(
                 core_graphics::event::CGEventTapProxy,
                 CGEventType,
@@ -268,12 +268,16 @@ mod platform {
             // SAFETY: The tap is disabled, removed from the run loop, its source
             // is invalidated, and the CGEventTap itself is dropped before `'tap`
             // ends. It runs only on the owning thread's run loop.
+            let mut events = vec![CGEventType::KeyDown, CGEventType::KeyUp];
+            if modifiers {
+                events.push(CGEventType::FlagsChanged);
+            }
             let tap = unsafe {
                 CGEventTap::new_unchecked(
                     CGEventTapLocation::Session,
                     CGEventTapPlacement::HeadInsertEventTap,
                     CGEventTapOptions::Default,
-                    vec![CGEventType::KeyDown, CGEventType::KeyUp],
+                    events,
                     callback,
                 )?
             };
@@ -1039,14 +1043,74 @@ mod platform {
         false
     }
 
+    // SDK IOKit/hidsystem/IOLLEvent.h 的 NX_DEVICE*KEYMASK，按 HID 224..231 排列。
+    const SIDE_BITS: [u64; 8] = [1, 2, 0x20, 8, 0x2000, 4, 0x40, 0x10];
+    const FLAGS: [CGEventFlags; 4] = [
+        CGEventFlags::CGEventFlagControl,
+        CGEventFlags::CGEventFlagShift,
+        CGEventFlags::CGEventFlagAlternate,
+        CGEventFlags::CGEventFlagCommand,
+    ];
+
+    fn modifier_transition(key: KeyCode, flags: CGEventFlags) -> Option<PressState> {
+        if !matches!(key.0, 0xe0..=0xe7) {
+            return None;
+        }
+        let index = usize::from(key.0 - 0xe0);
+        let sides = SIDE_BITS[index] | SIDE_BITS[index ^ 4];
+        let down = if flags.bits() & sides != 0 {
+            flags.bits() & SIDE_BITS[index] != 0
+        } else {
+            flags.contains(FLAGS[index % 4])
+        };
+        Some(if down {
+            PressState::Down
+        } else {
+            PressState::Up
+        })
+    }
+
+    fn with_modifiers(mut flags: CGEventFlags, keys: ModifierKeys) -> CGEventFlags {
+        for (i, flag) in FLAGS.iter().enumerate() {
+            let left = keys.contains(KeyCode(224 + i as u16));
+            let right = keys.contains(KeyCode(228 + i as u16));
+            flags.set(*flag, left || right);
+            flags.set(CGEventFlags::from_bits_retain(SIDE_BITS[i]), left);
+            flags.set(CGEventFlags::from_bits_retain(SIDE_BITS[i + 4]), right);
+        }
+        flags
+    }
+
+    fn held_modifiers() -> ModifierKeys {
+        let mut keys = ModifierKeys::default();
+        for key in (224..=231).map(KeyCode) {
+            if let Some(code) = hid_to_mac_keycode(key) {
+                // 只在启动或恢复捕获时查询硬件状态，避免把已按住的修饰键当成新输入。
+                if unsafe {
+                    ffi::CGEventSourceKeyState(CGEventSourceStateID::HIDSystemState as i32, code)
+                } {
+                    keys = keys.with(key, PressState::Down);
+                }
+            }
+        }
+        keys
+    }
+
     fn create_keyboard_tap<'a>(
         run_loop: &CFRunLoop,
         context: &'a RuntimeContext,
         device: DeviceId,
     ) -> Result<ActiveTap<'a>, ()> {
+        let track = context.engine.borrow().requires_modifiers();
+        if track {
+            let physical = held_modifiers();
+            context.engine.borrow_mut().seed_modifiers(device, physical);
+            context.output_tracker.borrow_mut().seed(physical);
+        }
         ActiveTap::create(
             run_loop,
             Arc::clone(&context.health),
+            track,
             move |proxy, event_type, event| {
                 if matches!(
                     event_type,
@@ -1085,6 +1149,12 @@ mod platform {
                 let state = match event_type {
                     CGEventType::KeyDown => PressState::Down,
                     CGEventType::KeyUp => PressState::Up,
+                    CGEventType::FlagsChanged => {
+                        let Some(state) = modifier_transition(keycode, event.get_flags()) else {
+                            return CallbackResult::Keep;
+                        };
+                        state
+                    }
                     _ => return CallbackResult::Keep,
                 };
                 let timestamp_ns = context.now_ns();
@@ -1103,8 +1173,8 @@ mod platform {
                 let escape_flags = CGEventFlags::CGEventFlagControl
                     | CGEventFlags::CGEventFlagAlternate
                     | CGEventFlags::CGEventFlagShift;
-                // 修饰键可能只产生 FlagsChanged。以物理 Escape 自带的标志识别紧急透传。
-                let processed = if context.bridge
+                // 订阅了 FlagsChanged 时由引擎优先处理实体逃生键并重放被映射的修饰键。
+                let processed = if !track
                     && keycode == KeyCode(0x29)
                     && state == PressState::Down
                     && !engine_state.is_paused()
@@ -1147,8 +1217,18 @@ mod platform {
                     &mut engine_state,
                     &mut output_tracker,
                     result.outputs,
-                    |output| {
-                        post_key_event(&context.source, proxy, output.key, output.state, false)
+                    |output, keys| {
+                        // 源键的 Fn、数字小键盘等标志不属于目标键。
+                        let mut flags = event.get_flags();
+                        flags.remove(
+                            CGEventFlags::CGEventFlagSecondaryFn
+                                | CGEventFlags::CGEventFlagNumericPad
+                                | CGEventFlags::CGEventFlagHelp,
+                        );
+                        if track {
+                            flags = with_modifiers(flags, keys);
+                        }
+                        post_key_event(&context.source, proxy, output, flags, false)
                     },
                 );
                 output_tracker.observe_input(
@@ -1157,12 +1237,17 @@ mod platform {
                     disposition,
                     engine_state.physical_modifiers(),
                 );
-                if output_ok
+                if track
+                    && output_ok
                     && disposition == OriginalDisposition::Forward
-                    && (output_tracker.modifiers().contains(KeyCode(0xe0))
-                        || output_tracker.modifiers().contains(KeyCode(0xe4)))
+                    && !emergency_paused
+                    && engine_state.observed_modifiers(device) != output_tracker.modifiers()
                 {
-                    event.set_flags(event.get_flags() | CGEventFlags::CGEventFlagControl);
+                    let flags = event.get_flags();
+                    let adjusted = with_modifiers(flags, output_tracker.modifiers());
+                    if adjusted != flags {
+                        event.set_flags(adjusted);
+                    }
                 }
                 drop(output_tracker);
                 if !output_ok {
@@ -1258,6 +1343,14 @@ mod platform {
         }
         // SAFETY: `context_ptr` points to the live Box<RuntimeContext> while callbacks are registered.
         let context = unsafe { &*(context_ptr as *const RuntimeContext) };
+        let physical = context
+            .engine
+            .borrow()
+            .requires_modifiers()
+            .then(held_modifiers);
+        if let Some(keys) = physical {
+            context.output_tracker.borrow_mut().set_physical(keys);
+        }
         let release_ok = release_engine_outputs(
             &context.engine,
             &context.output_tracker,
@@ -1265,6 +1358,9 @@ mod platform {
             null_mut(),
             true,
         );
+        if let Some(keys) = physical {
+            context.engine.borrow_mut().seed_modifiers(DEVICE_ID, keys);
+        }
         let decision = context
             .health
             .with_lifecycle(|machine| machine.on_device_removed(release_ok));
@@ -1337,10 +1433,20 @@ mod platform {
             });
             return;
         };
-        let output_ok =
-            emit_engine_outputs(&mut engine, &mut output_tracker, result.outputs, |output| {
-                post_key_event(&context.source, null_mut(), output.key, output.state, true)
-            });
+        let output_ok = emit_engine_outputs(
+            &mut engine,
+            &mut output_tracker,
+            result.outputs,
+            |output, keys| {
+                post_key_event(
+                    &context.source,
+                    null_mut(),
+                    output,
+                    with_modifiers(CGEventFlags::empty(), keys),
+                    true,
+                )
+            },
+        );
         drop(output_tracker);
         if !output_ok {
             context.push_event(PendingEvent::Fatal {
@@ -1374,8 +1480,14 @@ mod platform {
             return false;
         };
         engine.release_all();
-        tracker.release_all(|output, _| {
-            post_key_event(source, proxy, output.key, output.state, use_session_post)
+        tracker.release_all(|output, keys| {
+            post_key_event(
+                source,
+                proxy,
+                output,
+                with_modifiers(CGEventFlags::empty(), keys),
+                use_session_post,
+            )
         })
     }
 
@@ -1383,13 +1495,13 @@ mod platform {
         engine: &mut Engine,
         tracker: &mut super::OutputTracker,
         outputs: Vec<OutputKeyEvent>,
-        mut post: impl FnMut(OutputKeyEvent) -> bool,
+        mut post: impl FnMut(OutputKeyEvent, ModifierKeys) -> bool,
     ) -> bool {
-        if tracker.emit(outputs, |output, _| post(output)) {
+        if tracker.emit(outputs, &mut post) {
             return true;
         }
         engine.release_all();
-        let _ = tracker.release_all(|output, _| post(output));
+        let _ = tracker.release_all(post);
         false
     }
 
@@ -1403,8 +1515,8 @@ mod platform {
     fn post_key_event(
         source: &CGEventSource,
         proxy: core_graphics::event::CGEventTapProxy,
-        key: KeyCode,
-        state: PressState,
+        OutputKeyEvent { key, state }: OutputKeyEvent,
+        flags: CGEventFlags,
         use_session_post: bool,
     ) -> bool {
         let Some(mac_keycode) = hid_to_mac_keycode(key) else {
@@ -1415,12 +1527,10 @@ mod platform {
         else {
             return false;
         };
-        if matches!(key.0, 0xe0 | 0xe4) {
+        if matches!(key.0, 0xe0..=0xe7) {
             event.set_type(CGEventType::FlagsChanged);
-            let mut flags = event.get_flags();
-            flags.set(CGEventFlags::CGEventFlagControl, state == PressState::Down);
-            event.set_flags(flags);
         }
+        event.set_flags(flags);
         event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, INJECTED_EVENT_TAG);
         if use_session_post {
             event.post(CGEventTapLocation::Session);
@@ -1433,6 +1543,58 @@ mod platform {
     #[cfg(test)]
     mod macos_tests {
         use super::*;
+
+        #[test]
+        fn flags_distinguish_sides_and_preserve_unrelated_bits() {
+            let base = CGEventFlags::CGEventFlagAlphaShift | CGEventFlags::CGEventFlagSecondaryFn;
+            for (i, &flag) in FLAGS.iter().enumerate() {
+                let left = KeyCode(224 + i as u16);
+                let right = KeyCode(228 + i as u16);
+                let keys = ModifierKeys::from_key(right);
+                let flags = with_modifiers(base, keys);
+                assert!(flags.contains(base | flag));
+                assert_eq!(modifier_transition(right, flags), Some(PressState::Down));
+                assert_eq!(modifier_transition(left, flags), Some(PressState::Up));
+                assert_eq!(modifier_transition(left, flag), Some(PressState::Down));
+                assert_eq!(with_modifiers(flags, ModifierKeys::default()), base);
+            }
+            assert_eq!(modifier_transition(CAPS_LOCK, base), None);
+        }
+
+        #[test]
+        fn shortcut_flags_follow_each_successful_transition() {
+            let mut tracker = super::super::OutputTracker::default();
+            let mut flags = Vec::new();
+            let events = [
+                (225, true),
+                (227, true),
+                (5, true),
+                (5, false),
+                (227, false),
+                (225, false),
+            ];
+            assert!(tracker.emit(
+                events.map(|(code, down)| OutputKeyEvent {
+                    key: KeyCode(code),
+                    state: if down {
+                        PressState::Down
+                    } else {
+                        PressState::Up
+                    }
+                }),
+                |_, keys| {
+                    flags.push(with_modifiers(CGEventFlags::empty(), keys));
+                    true
+                }
+            ));
+            let shift = CGEventFlags::CGEventFlagShift;
+            let command = CGEventFlags::CGEventFlagCommand;
+            assert!(flags[0].contains(shift));
+            assert!(!flags[0].contains(command));
+            assert!(flags[1..4].iter().all(|f| f.contains(shift | command)));
+            assert_eq!(flags[4], flags[0]);
+            assert!(flags[5].is_empty());
+        }
 
         #[test]
         fn bridge_reserves_f18_only_when_requested() {

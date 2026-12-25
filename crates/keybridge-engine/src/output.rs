@@ -16,6 +16,11 @@ impl OutputTracker {
         self.visible = physical;
     }
 
+    /// 设备脱离时重新核对硬件基线，不改变已发出的状态。
+    pub fn set_physical(&mut self, keys: ModifierKeys) {
+        self.physical = keys;
+    }
+
     pub fn modifiers(&self) -> ModifierKeys {
         self.visible
     }

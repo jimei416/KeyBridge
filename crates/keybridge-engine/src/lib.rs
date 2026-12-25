@@ -241,14 +241,14 @@ impl Engine {
             .fold(ModifierKeys::default(), ModifierKeys::union)
     }
 
-    fn input_modifiers(&self, device: DeviceId) -> Modifiers {
+    /// 实际观察到的物理修饰键，包括已被规则拦截的按键。
+    pub fn observed_modifiers(&self, device: DeviceId) -> ModifierKeys {
         self.observed_down
             .iter()
             .filter(|key| key.device == device)
             .fold(ModifierKeys::default(), |keys, source| {
                 keys.with(source.key, PressState::Down)
             })
-            .categories()
     }
 
     // 同一修饰键可同时由多个组合、Tap-Hold 和物理键持有。
@@ -559,7 +559,7 @@ impl Engine {
 
     /// 只读查询当前层和前台下的规则，不消费单次层，不模拟连发、逃生或待决长按。
     pub fn lookup_rule(&self, device: DeviceId, key: KeyCode) -> Option<RuleMatch> {
-        self.lookup_with_modifiers(device, key, self.input_modifiers(device))
+        self.lookup_with_modifiers(device, key, self.observed_modifiers(device).categories())
     }
 
     pub fn lookup_with_modifiers(
@@ -648,7 +648,7 @@ impl Engine {
 
         let app = self.foreground.load(Ordering::Acquire);
         let modifiers = if self.rules.needs_modifiers {
-            self.input_modifiers(physical_key.device)
+            self.observed_modifiers(physical_key.device).categories()
         } else {
             Modifiers::default()
         };
