@@ -11,6 +11,10 @@
 mod caps_lock;
 #[cfg(target_os = "macos")]
 mod ffi;
+#[cfg(target_os = "macos")]
+mod foreground;
+#[cfg(target_os = "macos")]
+pub use foreground::diagnose_foreground;
 mod lifecycle;
 
 pub use lifecycle::{
@@ -624,7 +628,14 @@ mod platform {
         /// Core Graphics and IOKit objects remain on the thread that created them.
         /// The returned handle exposes lock-free/snapshot health reporting and calls
         /// only thread-safe `CFRunLoopStop`/`CFRunLoopWakeUp` during shutdown.
-        pub fn spawn(self) -> Result<MacKeyboardThread, MacBackendError> {
+        pub fn spawn(mut self) -> Result<MacKeyboardThread, MacBackendError> {
+            let observer = self.engine.bind_foreground().and_then(|foreground| {
+                let result = super::foreground::Observer::start(foreground);
+                if result.is_none() {
+                    eprintln!("foreground observer requires the main thread, using global rules");
+                }
+                result.map(|(observer, _)| observer)
+            });
             let bridge = self.bridge;
             let stop_requested = Arc::new(AtomicBool::new(false));
             let stop_for_thread = Arc::clone(&stop_requested);
@@ -644,6 +655,7 @@ mod platform {
                 .recv()
                 .map_err(|_| MacBackendError::ThreadFailed)??;
             Ok(MacKeyboardThread {
+                observer,
                 bridge,
                 caps_guard: None,
                 run_loop,
@@ -655,6 +667,7 @@ mod platform {
     }
 
     pub struct MacKeyboardThread {
+        observer: Option<super::foreground::Observer>,
         bridge: bool,
         caps_guard: Option<CapsLockGuard>,
         run_loop: CFRunLoop,
@@ -664,6 +677,16 @@ mod platform {
     }
 
     impl MacKeyboardThread {
+        /// 仅在启用应用规则时用主 RunLoop 等待，返回服务仍需等待的时间。
+        pub fn wait_for_workspace(&self, timeout: Duration) -> Duration {
+            if let Some(observer) = &self.observer {
+                observer.wait(timeout);
+                Duration::ZERO
+            } else {
+                timeout
+            }
+        }
+
         /// 服务控制线程调用。禁止在输入回调或 Tap 所在的 RunLoop 上执行 hidutil。
         pub fn sync_caps_lock(&mut self) -> Result<(), String> {
             if !self.bridge {

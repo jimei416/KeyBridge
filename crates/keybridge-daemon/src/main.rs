@@ -238,7 +238,13 @@ fn run() -> Result<(), String> {
             };
             return Err(format!("keyboard backend stopped unexpectedly: {detail}"));
         }
-        match watcher.recv_status_timeout(Duration::from_millis(250)) {
+        let timeout = Duration::from_millis(250);
+        #[cfg(target_os = "macos")]
+        let timeout = {
+            let RunningBackend::Mac(thread) = &backend;
+            thread.wait_for_workspace(timeout)
+        };
+        match watcher.recv_status_timeout(timeout) {
             Ok(WatchStatus::Reloaded { profile }) => {
                 let replacement = store.snapshot();
                 let previous = Arc::clone(&active_config);
@@ -337,6 +343,10 @@ fn run_diagnostics(config_path: &Path) -> Result<(), String> {
             diag.permissions.listen_event_access,
             diag.permissions.post_event_access,
             diag.permissions.accessibility_trusted
+        );
+        println!(
+            "foreground_initial={}",
+            keybridge_macos::diagnose_foreground(config.new_engine())
         );
         println!("devices={}", format_mac_devices(diag.devices));
         println!(

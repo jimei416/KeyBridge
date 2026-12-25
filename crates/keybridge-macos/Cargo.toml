@@ -13,6 +13,18 @@ keybridge-model = { path = "../keybridge-model" }
 core-foundation = "0.10"
 core-graphics = "0.25"
 core-foundation-sys = "0.8"
+objc2 = "0.6"
+block2 = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSWorkspace", "NSRunningApplication"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3.2"
+default-features = false
+features = ["std", "NSNotification", "NSOperation", "NSString", "block2"]
 
 [lints]
 workspace = true
