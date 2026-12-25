@@ -5,6 +5,13 @@
 
 #![deny(unsafe_code)]
 
+mod lifecycle;
+
+pub use lifecycle::{
+    BackoffPolicy, CaptureState, DeviceEnumerationState, FailureReason, MacBackendHealth,
+    MacDiagnostics, MacPermissionStatus, PowerState, RecoveryReason, SafePauseReason,
+};
+
 #[cfg(not(target_os = "macos"))]
 use keybridge_engine::Engine;
 #[cfg(any(target_os = "macos", test))]
@@ -62,7 +69,9 @@ impl OutputTracker {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacBackendError {
     UnsupportedPlatform,
+    PermissionDenied(MacPermissionStatus),
     TapUnavailable,
+    RecoveryExhausted,
     BackendFailed,
     ThreadFailed,
 }
