@@ -67,9 +67,7 @@ impl Rules {
     ) -> Result<Self, MappingError> {
         let mut result = Self::default();
         let mut seen = HashSet::new();
-        let mut controls = HashSet::new();
-        let mut targets = HashSet::new();
-        let mut layers = HashSet::new();
+
         for (
             index,
             ScopedRule {
@@ -128,29 +126,53 @@ impl Rules {
                 insert(GLOBAL)?;
             }
         }
-        for (&(layer, key, _), winner) in &result.winners {
+        result.validate_layers()?;
+        Ok(result)
+    }
+
+    fn validate_layers(&self) -> Result<(), MappingError> {
+        let mut controls = HashMap::<KeyCode, HashSet<usize>>::new();
+        let mut targets = HashMap::<u8, HashSet<usize>>::new();
+        let mut layers = HashMap::<u8, HashSet<usize>>::new();
+        for (&(layer, key, app), winner) in &self.winners {
             if let Some(id) = layer {
-                layers.insert(id);
+                layers.entry(id).or_default().insert(app);
             }
             if let MappingAction::Layer { target, .. } | MappingAction::TapLayer { target, .. } =
                 winner.action
             {
-                controls.insert(key);
-                targets.insert(target);
+                controls.entry(key).or_default().insert(app);
+                targets.entry(target).or_default().insert(app);
             }
         }
-        if let Some(&id) = targets.difference(&layers).next() {
-            return Err(MappingError::InvalidLayer(id));
+        // 全局入口和层规则允许跨应用复用。专属入口只能激活同一应用内可见的层。
+        let overlaps = |scope: &HashSet<usize>, app: usize| {
+            app == GLOBAL || scope.contains(&GLOBAL) || scope.contains(&app)
+        };
+        for (&id, apps) in &targets {
+            if !layers
+                .get(&id)
+                .is_some_and(|entries| apps.iter().all(|&app| overlaps(entries, app)))
+            {
+                return Err(MappingError::InvalidLayer(id));
+            }
         }
-        if let Some(&id) = layers.difference(&targets).next() {
-            return Err(MappingError::UnreachableLayer(id));
-        }
-        for &(layer, key, _) in result.winners.keys() {
-            if layer.is_some() && controls.contains(&key) {
+        for &(layer, key, app) in self.winners.keys() {
+            let Some(id) = layer else { continue };
+            if !targets
+                .get(&id)
+                .is_some_and(|entries| overlaps(entries, app))
+            {
+                return Err(MappingError::UnreachableLayer(id));
+            }
+            if controls
+                .get(&key)
+                .is_some_and(|entries| overlaps(entries, app))
+            {
                 return Err(MappingError::LayerControlConflict(key));
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     pub fn bind(&self, current: Arc<AtomicUsize>) -> Option<Foreground> {

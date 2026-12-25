@@ -162,3 +162,27 @@ action={{type="on_release",to=13}}
     assert_eq!(outputs[0].key, KeyCode(13));
     assert_eq!(outputs[1].state, Up);
 }
+
+#[test]
+fn layer_controls_and_entries_only_conflict_in_overlapping_apps() {
+    // 8 在浏览器切换到层 1，编辑器在层 2 可以复用这个键。
+    let extra = r#"
+[[rules]]
+app="editor"
+from=10
+action={type="momentary",target=2}
+[[rules]]
+app="editor"
+layer=2
+from=8
+action={type="key",to=11}
+"#;
+    let config = format!("{CONFIG}{extra}");
+    let mut e = compile_toml(&config).unwrap().new_engine();
+    e.bind_foreground().unwrap().publish(Some("C"));
+    key(&mut e, 10, Down);
+    assert_eq!(key(&mut e, 8, Down).outputs[0].key, KeyCode(11));
+    assert!(compile_toml(&config.replace("app=\"editor\"", "app=\"browser\"")).is_err());
+    // 编辑器无法进入只在浏览器有入口的层。
+    assert!(compile_toml(&CONFIG.replace("layer = 1", "layer = 1\napp = \"editor\"")).is_err());
+}
