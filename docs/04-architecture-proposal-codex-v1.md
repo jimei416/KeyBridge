@@ -314,6 +314,12 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 - 本机实测（macOS 27.2.1，arm64，`cargo run -p keybridge-daemon -- --config examples/minimal-config.toml --diagnose`）：`config=valid schema=1 profile=default`、`devices=enumerated(4)`、`power_notifier=ok`、`tap_teardown_balanced=true`；当进程仅具备 `listen_event_access=true` 而缺少 `post_event_access=false` / `accessibility_trusted=false` 时，主动拦截型 `CGEventTap` 创建失败（`event_tap=unavailable`，`overall=degraded`）。因此 `CGEventTapCreate` 仍作为最终权限真相源，且后续可收紧主动拦截态的 preflight 提示口径。
 - 仍待实机验收：带按住键状态的物理睡眠/唤醒循环、按住键期间热插拔外接 USB/蓝牙键盘、正式签名身份与 LaunchAgent 启动/权限撤销验证，以及 30 分钟稳态 RSS/空闲 CPU 测量。
 
+#### macOS Caps Lock 输入验证（2026-12-25）
+
+macOS 27.2.1 arm64 上，测试应用的主动 Session Tap 已正常创建，J → K 通过。按 Caps Lock 时前台窗口收到状态变更，用户观察到输入法切换，未观察到预期的 Esc 或 Ctrl。当前只接收 KeyDown/KeyUp 的路径不能兑现示例。锁定状态不代表物理按住状态，不能把 AlphaShift 的开关直接当作按下和松开。
+
+本机内建键盘上用 /usr/bin/hidutil 验证了 UserKeyMapping 从空表写入 Caps Lock → F18、读回以及清空。依据 Apple TN2450 和本机 SDK 的 kVK_F18，计划通过显式选项临时借用 F18 的普通键事件，保留原始配置和输入法偏好。启动前检查映射冲突，退出时仅清理本次写入且未被外部修改的映射。实体键时序、组合键、输入法行为、异常退出恢复与签名身份分别验收。
+
 ## 参考资料
 
 - Microsoft Learn：Windows 低级键盘/鼠标钩子、Raw Input、SendInput、UIPI、`MSLLHOOKSTRUCT` 和 `RAWINPUTHEADER`。
