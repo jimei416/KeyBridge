@@ -29,13 +29,25 @@ cargo run -p keybridge-daemon -- --config examples/minimal-config.toml --check-c
 cargo run -p keybridge-daemon -- --config examples/minimal-config.toml --diagnose
 ```
 
-在 macOS 或 Windows 前台启动键盘服务：
+在 macOS 上，请用实际启动服务的身份运行诊断，确认 `overall=ready` 且 `event_tap=ok`。若权限不足，在「系统设置」的「隐私与安全性」中检查「输入监控」和「设备控制和数据访问」（macOS 27.2.1 实测名称，其他版本可能显示为「辅助功能」）。测试应用获权不代表终端启动的服务也已获权。
+
+要让 Caps Lock 产生可区分的按下和松开事件，启动时显式启用 F18 转换。
+
+```sh
+cargo run -p keybridge-daemon -- --config examples/minimal-config.toml --caps-lock-via-f18
+```
+
+该选项仅在配置将 Caps Lock 作为输入时生效。它通过系统 hidutil 临时修改启动时已连接的键盘，期间实体 F18 也会触发该规则，Caps Lock 暂时不能用于切换输入法。程序不修改输入法偏好。已有非空 UserKeyMapping、设备匹配有歧义或写入校验失败时，后端拒绝启动。新接入的键盘需重启服务。请避免与其他改键工具同时写入映射。
+
+用 Ctrl+C 正常退出，程序会检查并清理自己写入的映射。强制终止或崩溃可能留下映射。可用 `hidutil property --matching keyboard --get UserKeyMapping` 检查。若仍有 Caps Lock → F18，重新连接对应外接键盘或重启 Mac，避免直接清空其他工具的映射。
+
+Windows 或 macOS 普通键配置使用以下启动方式。在 macOS 上省略上述选项时，系统可能继续用 Caps Lock 切换输入法。
 
 ```sh
 cargo run -p keybridge-daemon -- --config examples/minimal-config.toml
 ```
 
-当前配置会把 Caps Lock 短按映射为 Escape，长按映射为 Left Control。按 `Ctrl+Alt+Shift+Escape` 会暂停映射并透传键盘输入。重新启动服务或保存有效配置可以恢复映射。按 `Ctrl+C` 退出服务。macOS 需要授予系统要求的输入监控/辅助功能权限。服务目前以前台进程运行，尚未安装为后台登录服务。
+示例规则将 Caps Lock 短按映射为 Escape，长按映射为 Left Control。按 `Ctrl+Alt+Shift+Escape` 会暂停映射并透传键盘输入。重新启动服务或保存有效配置可以恢复映射。按 `Ctrl+C` 退出服务。服务目前以前台进程运行，尚未安装为后台登录服务。
 
 ## 文档
 
