@@ -6,7 +6,7 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 
 ### 已实现内容
 
-- 平台无关键盘规则引擎，包含单键映射、Tap-Hold、虚拟层、松开触发、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
+- 平台无关键盘规则引擎，包含单键映射、组合键输入与输出、跨平台 `Primary`、Tap-Hold、虚拟层、松开触发、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
 - macOS 会话级 `CGEventTap` 键盘后端（含显式生命周期状态机、有界退避恢复、RAII Tap/RunLoop/定时器清理、IOKit 睡眠/唤醒通知、`IOHIDManager` 键盘枚举与拔出安全释放、无弹窗权限预检），以及 Windows `WH_KEYBOARD_LL` 与 `SendInput` 键盘后端。
 - App Alias、应用专属规则、显式优先级和基础层离线查询。前台观察器按需启用，macOS 和 Windows 的实际切换效果仍待验收。
 - TOML schema v1 校验、原生文件变化监听、原子快照替换和配置错误回滚。
@@ -50,6 +50,38 @@ cargo run -p keybridge-daemon -- --config examples/minimal-config.toml
 
 示例规则将 Caps Lock 短按映射为 Escape，长按映射为 Left Control。按 `Ctrl+Alt+Shift+Escape` 会暂停映射并透传键盘输入。重新启动服务或保存有效配置可以恢复映射。按 `Ctrl+C` 退出服务。服务目前以前台进程运行，尚未安装为后台登录服务。
 
+## 跨平台组合键
+
+[组合键示例](examples/shortcuts.toml) 可在两端使用。先离线检查配置和规则命中，无需开启键盘监听。
+
+```sh
+cargo run -p keybridge-daemon -- --config examples/shortcuts.toml --check-config
+cargo run -p keybridge-daemon -- --config examples/shortcuts.toml --explain-key 64 --modifiers Primary
+```
+
+| 输入 | macOS 预期输出 | Windows 预期输出 |
+|---|---|---|
+| F6 | Command+C | Ctrl+C |
+| Primary+F7 | Command+Shift+P | Ctrl+Shift+P |
+| Alt+F8 | Esc | Esc |
+
+第二条规则用 HID 64 表示 F7，用 HID 19 表示 P。规则上的 `modifiers` 指定输入，动作内的 `modifiers` 指定输出。
+
+```toml
+[[rules]]
+from = 64
+modifiers = ["Primary"]
+action = { type = "shortcut", to = 19, modifiers = ["Primary", "Shift"] }
+```
+
+- 支持 `Primary`、`Ctrl`、`Shift`、`Alt`、`Meta`，区分大小写。`Meta` 对应 Command 或 Windows 键，`Alt` 在 Mac 上对应 Option。`Primary` 在 macOS 展开为 `Meta`，在 Windows 展开为 `Ctrl`。重复项、展开后重复和空的组合输出都会拒绝整份配置。
+- 先按住修饰键，再按主键。左右侧按同一类匹配，顺序不限，输入集合必须完全相同。示例中 `--modifiers Primary,Shift` 查询 F7 返回 `action=forward`。省略输入修饰键的规则可作为同作用域的回退，保留额外按住的修饰键。
+- 组合输入配 `key` 或 `shortcut` 时，暂时释放仅属于输入的物理修饰键。松开主键后，只恢复仍按住的修饰键。长按连发仅重复目标主键。其他同时按住的映射也可能影响系统的修饰状态。
+- 组合键包含一个普通主键。多个普通键同时按下触发的 Chords、按键序列和左右侧限定条件尚未实现。Tap-Hold 生成的虚拟修饰键会影响输出，不参与物理输入匹配。
+- `--modifiers` 可与 `--app-id` 一起使用。查询 `--explain-key 41 --modifiers Ctrl,Alt,Shift` 会显示 `action=emergency_pause`。离线结果只反映规则判定，不能证明操作系统接收了输出。
+
+通过环境诊断后可运行 `cargo run -p keybridge-daemon -- --config examples/shortcuts.toml`。新组合键路径仍待 macOS 正式签名及 LaunchAgent、Windows 实机验收。建议在测试窗口检查长按、先松修饰键、切换应用、暂停和退出后是否仍有按键被按住。
+
 ## 按应用映射同一个键
 
 [应用示例](examples/apps.toml) 将 F6（HID 63）映射到不同的键。可以先离线查询，不启动键盘后端，也不需要输入权限。
@@ -71,7 +103,7 @@ Windows 上把最后一个参数换成 `chrome.exe`。省略 `--app-id` 只查�
 Chrome 同时属于 `browser` 和 `chrome`，第 4 条规则的 `priority = 10` 高于第 2 条的默认值 0。查询结果中的 `rule=4` 表示第 4 个 `[[rules]]`，`KeyCode(78)` 表示 Page Down。若没有匹配项，结果为 `action=forward`。
 
 - 在 `[apps.别名]` 中填写 `macos` 的 Bundle ID 列表和 `windows` 的可执行文件名列表。至少填写一端。标识忽略大小写，按完整值匹配，不支持路径和通配符。规则的 `app` 填写已定义的别名，省略表示全局。
-- 从最近激活的虚拟层向基础层回退。每层内先选应用专属规则，再选全局规则。同作用域内优先级数值较大者生效。若任一平台存在同层、同键、同作用域且同优先级的重叠，整份配置会被拒绝。
+- 从最近激活的虚拟层向基础层回退。每层内先选应用专属规则，再选全局规则。同一作用域内先匹配完整修饰键集合，再回退到未指定修饰键的规则。相同输入下优先级数值较大者生效。若任一平台存在同层、同键、同修饰键集合、同作用域且同优先级的重叠，整份配置会被拒绝。
 - 按住期间切换应用，连发和松开沿用首次按下时的决定。由应用专属规则激活的层只对当时的应用标识可见。全局切层规则仍跨应用生效。
 - macOS 的 `--caps-lock-via-f18` 会修改键盘级映射。即使只有某个应用使用 Caps Lock，其他应用收到的未命中事件也可能是 F18。应用示例不需要该选项。
 
