@@ -2,7 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+mod rules;
+
+use rules::Rules;
+pub use rules::{Foreground, RuleMatch, ScopedRule};
 use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
 
@@ -103,11 +111,12 @@ const RIGHT_ALT: KeyCode = KeyCode(0xe6);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Hold {
     Key(KeyCode),
-    Layer(u8),
+    Layer(u8, usize),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ActiveLayer {
+    app: usize,
     source: PhysicalKey,
     target: u8,
     mode: LayerMode,
@@ -129,8 +138,8 @@ struct PendingTapHold {
 /// is released.
 #[derive(Clone)]
 pub struct Engine {
-    mappings: HashMap<KeyCode, MappingAction>,
-    layers: HashMap<u8, HashMap<KeyCode, MappingAction>>,
+    rules: Arc<Rules>,
+    foreground: Arc<AtomicUsize>,
     active_layers: Vec<ActiveLayer>,
     layer_keys: HashSet<PhysicalKey>,
     release_actions: HashMap<PhysicalKey, KeyCode>,
@@ -157,53 +166,20 @@ impl Engine {
     pub fn from_layered_rules(
         rules: impl IntoIterator<Item = (Option<u8>, KeyRule)>,
     ) -> Result<Self, MappingError> {
-        let mut mappings = HashMap::new();
-        let mut layers = HashMap::<u8, HashMap<KeyCode, MappingAction>>::new();
-        let mut controls = HashSet::new();
-        let mut targets = HashSet::new();
-        for (layer, rule) in rules {
-            validate_action(rule.from, rule.action)?;
-            if let MappingAction::Layer { target, .. } | MappingAction::TapLayer { target, .. } =
-                rule.action
-            {
-                if layer.is_some() {
-                    return Err(MappingError::LayerControlConflict(rule.from));
-                }
-                controls.insert(rule.from);
-                targets.insert(target);
-            }
-            if let Some(id) = layer {
-                if id == 0 {
-                    return Err(MappingError::InvalidLayer(id));
-                }
-                if layers
-                    .entry(id)
-                    .or_default()
-                    .insert(rule.from, rule.action)
-                    .is_some()
-                {
-                    return Err(MappingError::DuplicateLayerSource(id, rule.from));
-                }
-            } else if mappings.insert(rule.from, rule.action).is_some() {
-                return Err(MappingError::DuplicateSource(rule.from));
-            }
-        }
-        for id in &targets {
-            if !layers.contains_key(id) {
-                return Err(MappingError::InvalidLayer(*id));
-            }
-        }
-        for (id, table) in &layers {
-            if !targets.contains(id) {
-                return Err(MappingError::UnreachableLayer(*id));
-            }
-            if let Some(key) = table.keys().find(|k| controls.contains(k)) {
-                return Err(MappingError::LayerControlConflict(*key));
-            }
-        }
+        Self::from_scoped_rules(rules.into_iter().map(|(layer, rule)| ScopedRule {
+            layer,
+            rule,
+            priority: 0,
+            apps: None,
+        }))
+    }
+
+    pub fn from_scoped_rules<'a>(
+        rules: impl IntoIterator<Item = ScopedRule<'a>>,
+    ) -> Result<Self, MappingError> {
         Ok(Self {
-            mappings,
-            layers,
+            rules: Arc::new(Rules::compile(rules)?),
+            foreground: Arc::default(),
             layer_keys: HashSet::new(),
             release_actions: HashMap::new(),
             active_layers: Vec::new(),
@@ -218,8 +194,13 @@ impl Engine {
 
     /// 平台适配层据此决定是否需要启用特定输入路径。
     pub fn maps_source(&self, key: KeyCode) -> bool {
-        self.mappings.contains_key(&key)
-            || self.layers.values().any(|table| table.contains_key(&key))
+        self.rules.maps_source(key)
+    }
+
+    /// 只在启动后端时绑定。每次绑定都隔离旧观察器和配置快照。
+    pub fn bind_foreground(&mut self) -> Option<Foreground> {
+        self.foreground = Arc::default();
+        self.rules.bind(self.foreground.clone())
     }
 
     pub fn process(&mut self, event: InputEvent) -> Result<ProcessResult, EngineStateError> {
@@ -378,15 +359,7 @@ impl Engine {
 
     /// Returns whether this engine contains rules that require a timer source.
     pub fn requires_timed_actions(&self) -> bool {
-        self.mappings
-            .values()
-            .chain(self.layers.values().flat_map(|table| table.values()))
-            .any(|action| {
-                matches!(
-                    action,
-                    MappingAction::TapHold(_) | MappingAction::TapLayer { .. }
-                )
-            })
+        self.rules.requires_timed_actions()
     }
 
     /// Returns the earliest pending Tap-Hold deadline, if one is active.
@@ -467,11 +440,14 @@ impl Engine {
             || self.pending_tap_holds.contains_key(&key)
     }
 
-    fn activate(&mut self, source: PhysicalKey, target: u8, mode: LayerMode) {
+    fn activate(&mut self, source: PhysicalKey, target: u8, mode: LayerMode, app: usize) {
         self.layer_keys.insert(source);
         if mode != LayerMode::Momentary {
             if let Some(index) = self.active_layers.iter().position(|entry| {
-                entry.source.device == source.device && entry.target == target && entry.mode == mode
+                entry.source.device == source.device
+                    && entry.target == target
+                    && entry.mode == mode
+                    && entry.app == app
             }) {
                 self.active_layers.remove(index);
                 if mode == LayerMode::Toggle {
@@ -480,21 +456,36 @@ impl Engine {
             }
         }
         self.active_layers.push(ActiveLayer {
+            app,
             source,
             target,
             mode,
         });
     }
 
-    fn select_action(&mut self, key: PhysicalKey) -> Option<MappingAction> {
-        let action = self
-            .active_layers
+    /// 只读查询当前层和前台下的规则，不消费单次层，不模拟连发、逃生或待决长按。
+    pub fn lookup_rule(&self, device: DeviceId, key: KeyCode) -> Option<RuleMatch> {
+        self.lookup(
+            PhysicalKey { device, key },
+            self.foreground.load(Ordering::Acquire),
+        )
+    }
+
+    fn lookup(&self, key: PhysicalKey, app: usize) -> Option<RuleMatch> {
+        if self.paused {
+            return None;
+        }
+        self.active_layers
             .iter()
             .rev()
-            .filter(|entry| entry.source.device == key.device)
-            .find_map(|entry| self.layers[&entry.target].get(&key.key))
-            .or_else(|| self.mappings.get(&key.key))
-            .copied();
+            .filter(|entry| {
+                entry.source.device == key.device && (entry.app == 0 || entry.app == app)
+            })
+            .find_map(|entry| self.rules.lookup(Some(entry.target), key.key, app))
+            .or_else(|| self.rules.lookup(None, key.key, app))
+    }
+
+    fn consume_one_shot(&mut self, key: PhysicalKey, app: usize, action: Option<MappingAction>) {
         // 单次层在下一次普通键首次按下后消费，包括透传键。
         if !matches!(key.key.0, 0xe0..=0xe7)
             && !matches!(
@@ -503,10 +494,11 @@ impl Engine {
             )
         {
             self.active_layers.retain(|entry| {
-                entry.source.device != key.device || entry.mode != LayerMode::OneShot
+                entry.source.device != key.device
+                    || entry.mode != LayerMode::OneShot
+                    || (entry.app != 0 && entry.app != app)
             });
         }
-        action
     }
 
     fn resolve_hold(
@@ -516,8 +508,8 @@ impl Engine {
     ) -> Result<Vec<OutputKeyEvent>, EngineStateError> {
         match hold {
             Hold::Key(output) => Ok(self.press_output(key, output)?.outputs),
-            Hold::Layer(target) => {
-                self.activate(key, target, LayerMode::Momentary);
+            Hold::Layer(target, app) => {
+                self.activate(key, target, LayerMode::Momentary, app);
                 Ok(Vec::new())
             }
         }
@@ -544,13 +536,16 @@ impl Engine {
             return Ok(suppress_with(Vec::new()));
         }
 
-        let Some(action) = self.select_action(physical_key) else {
+        let app = self.foreground.load(Ordering::Acquire);
+        let selected = self.lookup(physical_key, app);
+        self.consume_one_shot(physical_key, app, selected.map(|winner| winner.action));
+        let Some(RuleMatch { action, app, .. }) = selected else {
             return Ok(forward_original());
         };
 
         match action {
             MappingAction::Layer { target, mode } => {
-                self.activate(physical_key, target, mode);
+                self.activate(physical_key, target, mode, app);
                 Ok(suppress_with(Vec::new()))
             }
             MappingAction::TapLayer {
@@ -563,7 +558,7 @@ impl Engine {
                     physical_key,
                     PendingTapHold {
                         tap,
-                        hold: Hold::Layer(target),
+                        hold: Hold::Layer(target, app),
                         deadline_ns: timestamp_ns.saturating_add(timeout_ns),
                         hold_on_other_key,
                     },

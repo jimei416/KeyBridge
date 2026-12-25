@@ -1,0 +1,259 @@
+//! 不可变规则索引。应用标识仅在编译和前台切换时解析，输入线程只读取数字 ID。
+
+use super::{KeyCode, KeyRule, MappingAction, MappingError, validate_action};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+const GLOBAL: usize = 0;
+
+#[derive(Clone, Copy)]
+pub struct ScopedRule<'a> {
+    pub layer: Option<u8>,
+    pub rule: KeyRule,
+    pub priority: i32,
+    /// None 表示全局，空列表表示此平台没有匹配项。
+    pub apps: Option<&'a [String]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuleMatch {
+    /// 从 1 开始的配置规则序号。
+    pub rule_number: usize,
+    pub layer: Option<u8>,
+    pub priority: i32,
+    pub action: MappingAction,
+    pub(crate) app: usize,
+}
+
+impl RuleMatch {
+    pub fn is_app_specific(&self) -> bool {
+        self.app != GLOBAL
+    }
+}
+
+/// 平台观察器持有的发布端。未知或未配置的应用只启用全局规则。
+#[derive(Clone)]
+pub struct Foreground {
+    index: Arc<HashMap<String, usize>>,
+    current: Arc<AtomicUsize>,
+}
+
+impl Foreground {
+    pub fn publish(&self, identifier: Option<&str>) {
+        let id = identifier
+            .and_then(|name| self.index.get(&name.to_lowercase()))
+            .copied()
+            .unwrap_or(GLOBAL);
+        self.current.store(id, Ordering::Release);
+    }
+}
+
+type Slot = (Option<u8>, KeyCode, usize);
+
+#[derive(Default)]
+pub(crate) struct Rules {
+    apps: Arc<HashMap<String, usize>>,
+    winners: HashMap<Slot, RuleMatch>,
+}
+
+impl Rules {
+    pub fn compile<'a>(
+        rules: impl IntoIterator<Item = ScopedRule<'a>>,
+    ) -> Result<Self, MappingError> {
+        let mut result = Self::default();
+        let mut seen = HashSet::new();
+        let mut controls = HashSet::new();
+        let mut targets = HashSet::new();
+        let mut layers = HashSet::new();
+        for (
+            index,
+            ScopedRule {
+                layer,
+                rule,
+                priority,
+                apps,
+            },
+        ) in rules.into_iter().enumerate()
+        {
+            validate_action(rule.from, rule.action)?;
+            if layer == Some(0) {
+                return Err(MappingError::InvalidLayer(0));
+            }
+            if let MappingAction::Layer { target, .. } | MappingAction::TapLayer { target, .. } =
+                rule.action
+            {
+                if layer.is_some() {
+                    return Err(MappingError::LayerControlConflict(rule.from));
+                }
+                if target == 0 {
+                    return Err(MappingError::InvalidLayer(target));
+                }
+            }
+            let mut insert = |app| {
+                let slot = (layer, rule.from, app);
+                // 已被高优先级覆盖的两条低优先级规则也不能同分。
+                if !seen.insert((slot, priority)) {
+                    return Err(match layer {
+                        Some(id) => MappingError::DuplicateLayerSource(id, rule.from),
+                        None => MappingError::DuplicateSource(rule.from),
+                    });
+                }
+                let candidate = RuleMatch {
+                    rule_number: index + 1,
+                    layer,
+                    priority,
+                    action: rule.action,
+                    app,
+                };
+                let winner = result.winners.entry(slot).or_insert(candidate);
+                if priority > winner.priority {
+                    *winner = candidate;
+                }
+                Ok(())
+            };
+            if let Some(names) = apps {
+                for name in names {
+                    let next = result.apps.len() + 1;
+                    let id = *Arc::make_mut(&mut result.apps)
+                        .entry(name.to_lowercase())
+                        .or_insert(next);
+                    insert(id)?;
+                }
+            } else {
+                insert(GLOBAL)?;
+            }
+        }
+        for (&(layer, key, _), winner) in &result.winners {
+            if let Some(id) = layer {
+                layers.insert(id);
+            }
+            if let MappingAction::Layer { target, .. } | MappingAction::TapLayer { target, .. } =
+                winner.action
+            {
+                controls.insert(key);
+                targets.insert(target);
+            }
+        }
+        if let Some(&id) = targets.difference(&layers).next() {
+            return Err(MappingError::InvalidLayer(id));
+        }
+        if let Some(&id) = layers.difference(&targets).next() {
+            return Err(MappingError::UnreachableLayer(id));
+        }
+        for &(layer, key, _) in result.winners.keys() {
+            if layer.is_some() && controls.contains(&key) {
+                return Err(MappingError::LayerControlConflict(key));
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn bind(&self, current: Arc<AtomicUsize>) -> Option<Foreground> {
+        (!self.apps.is_empty()).then(|| Foreground {
+            index: self.apps.clone(),
+            current,
+        })
+    }
+
+    pub fn maps_source(&self, key: KeyCode) -> bool {
+        self.winners.keys().any(|&(_, source, _)| source == key)
+    }
+
+    pub fn requires_timed_actions(&self) -> bool {
+        self.winners.values().any(|winner| {
+            matches!(
+                winner.action,
+                MappingAction::TapHold(_) | MappingAction::TapLayer { .. }
+            )
+        })
+    }
+
+    pub fn lookup(&self, layer: Option<u8>, key: KeyCode, app: usize) -> Option<RuleMatch> {
+        if app != GLOBAL {
+            if let Some(found) = self.winners.get(&(layer, key, app)) {
+                return Some(*found);
+            }
+        }
+        self.winners.get(&(layer, key, GLOBAL)).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, OriginalDisposition};
+    use keybridge_model::{
+        DeviceId, InputCode, InputEvent,
+        PressState::{Down, Up},
+    };
+
+    fn rule(to: u16, priority: i32, apps: Option<&[String]>) -> ScopedRule<'_> {
+        ScopedRule {
+            layer: None,
+            priority,
+            apps,
+            rule: KeyRule {
+                from: KeyCode(4),
+                action: MappingAction::Key(KeyCode(to)),
+            },
+        }
+    }
+
+    #[test]
+    fn app_precedes_global_and_repeat_keeps_original_output() {
+        let apps = ["Editor".into()];
+        let mut engine = Engine::from_scoped_rules([
+            rule(5, 100, None),
+            rule(6, -1, Some(&apps)),
+            rule(7, -2, Some(&apps)),
+        ])
+        .unwrap();
+        let foreground = engine.bind_foreground().unwrap();
+        let event = |state| InputEvent {
+            device: DeviceId(0),
+            input: InputCode::Key(KeyCode(4)),
+            timestamp_ns: 0,
+            state,
+        };
+        let lookup = |e: &Engine| e.lookup_rule(DeviceId(0), KeyCode(4)).unwrap().rule_number;
+        assert_eq!(lookup(&engine), 1);
+        foreground.publish(Some("EDITOR"));
+        assert_eq!(lookup(&engine), 2);
+        assert_eq!(
+            engine.process(event(Down)).unwrap().outputs[0].key,
+            KeyCode(6)
+        );
+        foreground.publish(None);
+        assert_eq!(lookup(&engine), 1);
+        for state in [Down, Up] {
+            let output = engine.process(event(state)).unwrap().outputs[0];
+            assert_eq!((output.key, output.state), (KeyCode(6), state));
+        }
+        engine.pause();
+        foreground.publish(Some("Editor"));
+        assert!(engine.lookup_rule(DeviceId(0), KeyCode(4)).is_none());
+        assert_eq!(
+            engine.process(event(Down)).unwrap().original,
+            OriginalDisposition::Forward
+        );
+    }
+
+    #[test]
+    fn lower_priority_ties_are_rejected_even_if_shadowed() {
+        let apps = ["editor".into(), "terminal".into()];
+        let alias = ["TERMINAL".into()];
+        assert!(matches!(
+            Engine::from_scoped_rules([
+                rule(5, 1, Some(&apps)),
+                rule(6, 0, Some(&alias)),
+                rule(7, 0, Some(&apps))
+            ]),
+            Err(MappingError::DuplicateSource(KeyCode(4)))
+        ));
+    }
+}
