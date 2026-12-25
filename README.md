@@ -6,7 +6,7 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 
 ### 已实现内容
 
-- 平台无关键盘规则引擎，包含单键映射、Tap-Hold、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
+- 平台无关键盘规则引擎，包含单键映射、Tap-Hold、虚拟层、松开触发、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
 - macOS 会话级 `CGEventTap` 键盘后端（含显式生命周期状态机、有界退避恢复、RAII Tap/RunLoop/定时器清理、IOKit 睡眠/唤醒通知、`IOHIDManager` 键盘枚举与拔出安全释放、无弹窗权限预检），以及 Windows `WH_KEYBOARD_LL` 与 `SendInput` 键盘后端。
 - TOML schema v1 校验、原生文件变化监听、原子快照替换和配置错误回滚。
 - 前台运行的 `keybridge-daemon` 命令行服务，支持 `--diagnose` 环境诊断、结构化健康状态输出（仅在离散状态变更时打印）；配置变化后会重启后端并在启动失败时尝试恢复旧配置。
@@ -48,6 +48,34 @@ cargo run -p keybridge-daemon -- --config examples/minimal-config.toml
 ```
 
 示例规则将 Caps Lock 短按映射为 Escape，长按映射为 Left Control。按 `Ctrl+Alt+Shift+Escape` 会暂停映射并透传键盘输入。重新启动服务或保存有效配置可以恢复映射。按 `Ctrl+C` 退出服务。服务目前以前台进程运行，尚未安装为后台登录服务。
+
+## 进阶键盘示例
+
+[方向键层](examples/navigation.toml) 和原来的 [Ctrl 示例](examples/minimal-config.toml) 可分别使用。方向键层中，Caps Lock 短按输出 Esc，按住 180 ms 或期间按下其他键即可进入方向键层。按住 Caps Lock 时，H、J、K、L 依次对应左、下、上、右。松开 Caps Lock 后恢复基础层。
+
+在已获权的 macOS 启动环境中运行以下命令。Windows 使用同一份配置，省略 `--caps-lock-via-f18`。
+
+```sh
+cargo run -p keybridge-daemon -- --config examples/navigation.toml --caps-lock-via-f18
+```
+
+也可以替换方向键示例第一条规则的 `action`，保留后面的 `layer = 1` 规则。
+
+| 动作 | 效果 |
+| --- | --- |
+| `{ type = "momentary", target = 1 }` | 按下立即进入，松开退出 |
+| `{ type = "toggle", target = 1 }` | 按一次锁定，再按一次解除 |
+| `{ type = "one_shot", target = 1 }` | 对下一次普通键按下生效，未映射的普通键也会消耗这次机会 |
+
+例如，要在松开 F6 时发送一次 Esc，可追加以下独立规则。原来的 F6 会被拦截。
+
+```toml
+[[rules]]
+from = 63
+action = { type = "on_release", to = 41 }
+```
+
+虚拟层和松开触发已通过配置与引擎测试，仍待实体键盘验收。
 
 ## 文档
 

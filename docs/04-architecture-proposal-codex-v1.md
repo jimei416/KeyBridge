@@ -90,7 +90,7 @@ IPC 采用 Windows Named Pipe、macOS/Linux Unix Domain Socket。服务端校验
 
 建议使用 TOML，根节点带 `schema_version` 和 `profile`。物理键码与逻辑动作分开保存，配置中使用 `Primary`、`Secondary` 这类语义修饰键。Windows 和 Linux 将 `Primary` 编译为 Ctrl，macOS 编译为 Command。设备规则优先使用稳定设备标识，路径或临时句柄只用于当前会话。
 
-当前 Rust 配置 crate 已冻结 schema v1 的最小键盘规则格式。按键值为 USB HID Keyboard/Keypad Usage ID，使用十进制整数。v1 只实现单键映射和 Tap-Hold，应用、设备、layer、chord、文本与命令动作尚未进入解析器。
+当前 Rust 配置 crate 已冻结 schema v1 的最小键盘规则格式。按键值为 USB HID Keyboard/Keypad Usage ID，使用十进制整数。v1 已支持单键映射、Tap-Hold、虚拟层和松开触发。语义修饰键、应用、设备、chord、文本与命令动作尚未进入解析器。
 
 ```toml
 schema_version = 1
@@ -101,7 +101,13 @@ from = 57
 action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_other_key = true }
 ```
 
-`type = "key"` 要求 `to`；`type = "tap_hold"` 要求 `tap`、`hold` 和大于零的 `timeout_ms`。`hold_on_other_key` 默认为 `true`。空规则列表表示不启用任何映射。键码必须属于当前 macOS 与 Windows 键盘适配器共同支持的 USB HID usage 范围（`0x04..=0x31`、`0x33..=0x45`、`0x4a..=0x4b`、`0x4d..=0x63`、`0xe0..=0xe7`）。未识别字段、重复来源、无效映射和不支持的 schema 版本都会拒绝整份配置。
+`type = "key"` 要求 `to`；`type = "tap_hold"` 要求 `tap`、`hold` 和大于零的 `timeout_ms`。`hold_on_other_key` 默认为 `true`。空规则列表表示不启用任何映射。键码必须属于当前 macOS 与 Windows 键盘适配器共同支持的 USB HID usage 范围（`0x04..=0x31`、`0x33..=0x45`、`0x4a..=0x4b`、`0x4d..=0x63`、`0xe0..=0xe7`）。未识别字段、同层重复来源、无效映射和不支持的 schema 版本都会拒绝整份配置。
+
+虚拟层和松开触发已通过自动化测试，仍待平台实测。示例见 [navigation.toml](../examples/navigation.toml)。
+
+- 不写 `layer` 的规则属于基础层。层号为 1–255。基础层通过 `momentary`、`toggle`、`one_shot` 的 `target` 引用目标层，分别表示按住、锁定和单次生效。`tap_layer` 使用 `target` 替换 `tap_hold` 的 `hold`，长按时按住切层。未定义层、无入口层、层内切层或覆盖切层键均拒绝编译。
+- 引擎按后端提供的 DeviceId 隔离层状态。后端合并键盘时层也会共享。优先匹配最近激活的层，逐层回退到基础层。首次按下确定输出或透传，连发和松开沿用该决定。普通键首次按下后消耗该设备的单次层，修饰键和切层键除外。
+- `on_release` 要求 `to`。按下和连发均被拦截，匹配的松开触发一次按下与松开。若其他规则仍持有目标键，跳过此次瞬时输出。暂停、设备释放、全量释放均清除对应的层状态和待触发动作。
 
 建议规则优先级从高到低为：设备 + 应用、应用、设备、全局。若同级规则冲突，校验直接报错，不用不透明的“最后一条覆盖前一条”。逻辑应用 alias 的平台匹配列表可以包含多个标识，并能在 GUI 中从正在运行的应用列表选择。
 
