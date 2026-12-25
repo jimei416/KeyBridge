@@ -227,7 +227,7 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 | 平台 | 事件驱动接口 | 收到通知后的动作 |
 |---|---|---|
 | Windows | `WM_POWERBROADCAST`（`PBT_APMSUSPEND`、`PBT_APMRESUMEAUTOMATIC`）、Raw Input 的 `WM_INPUT_DEVICE_CHANGE`、`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` | suspend 前清理 pending 状态。resume 后重建失效对象并重枚举设备。设备到达/移除时更新设备集合。前台窗口变更时更新应用上下文或卸载游戏排除规则下的输入钩子。 |
-| macOS | `NSWorkspace.willSleepNotification`、`NSWorkspace.didWakeNotification`、`IOHIDManager` 设备匹配/移除 callback | 睡眠前释放虚拟按键并停用输入 tap。唤醒后恢复 event tap、重新枚举设备并清理旧的 pending 状态。 |
+| macOS | IOKit `IORegisterForSystemPower`（`kIOMessageCanSystemSleep` / `kIOMessageSystemWillSleep` / `kIOMessageSystemWillPowerOn` / `kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillNotSleep`）、`IOHIDManager` 设备匹配/移除 callback | 无头常驻服务直接在后端 `CFRunLoop` 上注册 IOKit 电源通知，避免引入 AppKit 依赖以控制常驻内存。睡眠前释放虚拟按键、停用并移除 event tap，随后立即调用 `IOAllowPowerChange`；唤醒后刷新 HID 键盘集合、重新检查权限并按有界退避恢复 event tap。 |
 | Linux | systemd-logind `PrepareForSleep` D-Bus 信号、udev/libudev 设备事件 | 睡眠前释放虚拟按键。resume 后重新打开设备节点并重建 uinput 设备。设备增删时更新 grab 和规则映射。logind 信号不覆盖所有低层内核状态变化，设备文件失效时仍需触发重新枚举。 |
 
 - 监听用户会话锁定/解锁。进入锁屏或安全桌面时暂停上下文专用映射，回到活动会话后重新确定前台应用和设备状态。
@@ -307,6 +307,12 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 - Windows 键盘和鼠标后端分开启停。没有鼠标规则时不安装鼠标 Hook。`SendInput` 输出带可识别标记，回调首先识别并放行 KeyBridge 自身事件。
 - 两端都区分进程状态、Hook/Tap 状态、配置加载状态、设备枚举状态和最近一次有效事件时间。进程存活不代表捕获链路健康。
 - 故障恢复先释放已输出的虚拟按键，再切到透传。无法证明释放成功时进入安全暂停，诊断记录说明原因，不伪报正常运行。
+
+#### macOS 生命周期与健康状态实测记录（2026-12-25）
+
+- 已实现：`keybridge-macos` 显式生命周期状态机（`BackoffPolicy` 有界退避、释放失败安全暂停、权限不足透传停靠）、RAII EventTap/RunLoopSource/Timer 清理与计数平衡、IOKit 电源通知与睡眠确认、`IOHIDManager` 键盘/小键盘枚举与拔出释放、`CGPreflight*`/`AXIsProcessTrusted` 无弹窗权限预检，以及 `keybridge-daemon --diagnose` 与离散状态变更健康输出。
+- 本机实测（macOS 27.2.1，arm64，`cargo run -p keybridge-daemon -- --config examples/minimal-config.toml --diagnose`）：`config=valid schema=1 profile=default`、`devices=enumerated(4)`、`power_notifier=ok`、`tap_teardown_balanced=true`；当进程仅具备 `listen_event_access=true` 而缺少 `post_event_access=false` / `accessibility_trusted=false` 时，主动拦截型 `CGEventTap` 创建失败（`event_tap=unavailable`，`overall=degraded`）。因此 `CGEventTapCreate` 仍作为最终权限真相源，且后续可收紧主动拦截态的 preflight 提示口径。
+- 仍待实机验收：带按住键状态的物理睡眠/唤醒循环、按住键期间热插拔外接 USB/蓝牙键盘、正式签名身份与 LaunchAgent 启动/权限撤销验证，以及 30 分钟稳态 RSS/空闲 CPU 测量。
 
 ## 参考资料
 
