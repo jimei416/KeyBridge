@@ -163,3 +163,65 @@ fn emergency_escape_restores_masked_physical_modifiers_after_releasing_shortcut(
     assert_eq!(send(&mut e, 4, Up).original, Suppress);
     assert!(e.release_all().outputs.is_empty());
 }
+
+// 穷举左右 8 个实体键的 256 种状态和 16 种目标集合。分别测试先放主键、
+// 先放修饰键，以及按住时停止后端。只观察交付给系统的事件。
+#[test]
+fn every_modifier_set_balances_across_release_orders_and_shutdown() {
+    use keybridge_engine::ModifierKeys;
+
+    let apply = |keys: &mut ModifierKeys, event: OutputKeyEvent| {
+        if matches!(event.key.0, 224..=231) {
+            assert_ne!(keys.contains(event.key), event.state == Down, "{event:?}");
+            *keys = keys.with(event.key, event.state);
+        }
+    };
+    for bits in 0..=255u16 {
+        let physical = (0..8)
+            .filter(|i| bits & (1 << i) != 0)
+            .fold(ModifierKeys::default(), |keys, i| {
+                keys.with(KeyCode(224 + i), Down)
+            });
+        for mask in 0..16 {
+            let mut target = M::default();
+            for (bit, modifier) in [M::CTRL, M::SHIFT, M::ALT, M::META].into_iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    target.insert(modifier);
+                }
+            }
+            let mut e =
+                Engine::from_scoped_rules([rule(4, physical.categories(), 5, target)]).unwrap();
+            e.seed_modifiers(DeviceId(1), physical);
+            let mut keys = physical;
+            let down = send(&mut e, 4, Down);
+            assert_eq!(down.outputs.last(), Some(&out(5, Down)));
+            for event in down.outputs {
+                apply(&mut keys, event);
+            }
+            assert_eq!(keys.categories(), target);
+            for releases in [
+                e.clone().release_all().outputs,
+                send(&mut e.clone(), 4, Up).outputs,
+            ] {
+                assert_eq!(releases.first(), Some(&out(5, Up)));
+                let mut visible = keys;
+                for event in releases {
+                    apply(&mut visible, event);
+                }
+                assert_eq!(visible, physical);
+            }
+            for key in physical.keys() {
+                let result = send(&mut e, key.0, Up);
+                if result.original == Forward {
+                    apply(&mut keys, out(key.0, Up));
+                }
+                assert_eq!(keys.categories(), target);
+            }
+            for event in send(&mut e, 4, Up).outputs {
+                apply(&mut keys, event);
+            }
+            assert_eq!(keys, ModifierKeys::default());
+            assert!(e.release_all().outputs.is_empty());
+        }
+    }
+}
