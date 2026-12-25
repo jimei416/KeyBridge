@@ -361,6 +361,10 @@ impl Engine {
         timestamp_ns: u64,
     ) -> Result<ProcessResult, EngineStateError> {
         if let Some(output_key) = self.active_mappings.get(&physical_key).copied() {
+            // HID 左右 Ctrl、Shift、Alt、GUI 只需一次按下。源键连发不能重发修饰状态。
+            if matches!(output_key.0, 0xe0..=0xe7) {
+                return Ok(suppress_with(Vec::new()));
+            }
             // Repeated key-down events preserve the platform's normal key
             // repeat behavior without adding another output holder.
             return Ok(suppress_with(vec![OutputKeyEvent {
@@ -659,6 +663,45 @@ mod tests {
         assert_eq!(first_down.outputs[0].state, PressState::Down);
         assert_eq!(repeated_down.outputs[0].state, PressState::Down);
         assert_eq!(up.outputs[0].state, PressState::Up);
+    }
+
+    #[test]
+    fn tap_hold_modifier_ignores_auto_repeat_until_release() {
+        for modifier in 0xe0..=0xe7 {
+            let key = KeyCode(modifier);
+            let mut engine = Engine::from_rules([KeyRule {
+                from: KEY_A,
+                action: MappingAction::TapHold(TapHoldMapping {
+                    tap: ESCAPE_KEY,
+                    hold: key,
+                    timeout_ns: 180,
+                    hold_on_other_key: true,
+                }),
+            }])
+            .unwrap();
+            let press = |state, time| event(DEVICE_ONE, KEY_A, state, time);
+            engine.process(press(PressState::Down, 0)).unwrap();
+            assert_eq!(
+                engine.tick(180).unwrap().outputs,
+                [OutputKeyEvent {
+                    key,
+                    state: PressState::Down
+                }]
+            );
+            for time in 181..201 {
+                let repeated = engine.process(press(PressState::Down, time)).unwrap();
+                assert_eq!(repeated.original, OriginalDisposition::Suppress);
+                assert!(repeated.outputs.is_empty());
+            }
+            assert_eq!(
+                engine.process(press(PressState::Up, 201)).unwrap().outputs,
+                [OutputKeyEvent {
+                    key,
+                    state: PressState::Up
+                }]
+            );
+            assert!(engine.release_all().outputs.is_empty());
+        }
     }
 
     #[test]
