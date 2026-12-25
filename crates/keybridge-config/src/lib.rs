@@ -19,7 +19,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use keybridge_engine::{
-    Engine, KeyMapping, KeyRule, LayerMode, MappingAction, ScopedRule, TapHoldMapping,
+    Engine, KeyMapping, KeyRule, LayerMode, MappingAction, Modifiers, ScopedRule, TapHoldMapping,
 };
 use keybridge_model::{DeviceId, KeyCode};
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -45,12 +45,22 @@ impl CompiledConfig {
         key: u16,
         app: Option<&str>,
     ) -> Result<Option<keybridge_engine::RuleMatch>, ConfigError> {
+        self.lookup_base_shortcut(key, &[], app)
+    }
+
+    pub fn lookup_base_shortcut(
+        &self,
+        key: u16,
+        names: &[String],
+        app: Option<&str>,
+    ) -> Result<Option<keybridge_engine::RuleMatch>, ConfigError> {
         let key = valid_key_code("from", key)?;
+        let modifiers = Platform::current().resolve(names, "query")?;
         let mut engine = self.new_engine();
         if let Some(foreground) = engine.bind_foreground() {
             foreground.publish(app);
         }
-        Ok(engine.lookup_rule(DeviceId(0), key))
+        Ok(engine.lookup_with_modifiers(DeviceId(0), key, modifiers))
     }
 }
 
@@ -411,6 +421,8 @@ pub struct RuleDocument {
     pub priority: i32,
     pub layer: Option<u8>,
     pub from: u16,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
     pub action: ActionDocument,
 }
 
@@ -436,6 +448,10 @@ pub enum ActionDocument {
         #[serde(default = "default_hold_on_other_key")]
         hold_on_other_key: bool,
     },
+    Shortcut {
+        to: u16,
+        modifiers: Vec<String>,
+    },
     Key {
         to: u16,
     },
@@ -460,6 +476,57 @@ fn timeout_ns(from: u16, ms: u64) -> Result<u64, ConfigError> {
         .ok_or(ConfigError::TimeoutOverflow { from })
 }
 
+#[derive(Clone, Copy)]
+enum Platform {
+    MacOs,
+    Windows,
+}
+
+impl Platform {
+    fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::MacOs
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::MacOs => "macos",
+            Self::Windows => "windows",
+        }
+    }
+
+    fn resolve(self, names: &[String], field: &str) -> Result<Modifiers, ConfigError> {
+        let mut result = Modifiers::default();
+        for name in names {
+            let modifier = match name.as_str() {
+                "Primary" => match self {
+                    Self::MacOs => Modifiers::META,
+                    Self::Windows => Modifiers::CTRL,
+                },
+                "Ctrl" => Modifiers::CTRL,
+                "Shift" => Modifiers::SHIFT,
+                "Alt" => Modifiers::ALT,
+                "Meta" => Modifiers::META,
+                _ => {
+                    return Err(ConfigError::Engine(format!(
+                        "{field}: unknown modifier {name:?}"
+                    )));
+                }
+            };
+            if !result.insert(modifier) {
+                return Err(ConfigError::Engine(format!(
+                    "{} {field}: duplicate modifier {name:?}",
+                    self.name()
+                )));
+            }
+        }
+        Ok(result)
+    }
+}
+
 impl ConfigDocument {
     pub fn parse(toml_source: &str) -> Result<Self, ConfigError> {
         toml::from_str(toml_source).map_err(|error| ConfigError::Parse(error.to_string()))
@@ -475,10 +542,31 @@ impl ConfigDocument {
         for (name, alias) in &self.apps {
             alias.validate(name)?;
         }
+        // 两端共同校验，包括仅在另一平台展开后出现的冲突。
+        let macos = self.build(Platform::MacOs)?;
+        let windows = self.build(Platform::Windows)?;
+        let engine = match Platform::current() {
+            Platform::Windows => windows,
+            Platform::MacOs => macos,
+        };
+        Ok(CompiledConfig {
+            schema_version: self.schema_version,
+            profile: self.profile,
+            engine,
+        })
+    }
+
+    fn build(&self, platform: Platform) -> Result<Engine, ConfigError> {
         let mut rules = Vec::with_capacity(self.rules.len());
-        for rule in self.rules {
+        for (index, rule) in self.rules.iter().enumerate() {
+            let field = format!("rule {}", index + 1);
+            let modifiers = platform.resolve(&rule.modifiers, &field)?;
             let from = valid_key_code("from", rule.from)?;
             let action = match rule.action {
+                ActionDocument::Shortcut { to, ref modifiers } => MappingAction::Shortcut {
+                    key: valid_key_code("to", to)?,
+                    modifiers: platform.resolve(modifiers, &format!("{field} action"))?,
+                },
                 ActionDocument::OnRelease { to } => {
                     MappingAction::OnRelease(valid_key_code("to", to)?)
                 }
@@ -523,40 +611,26 @@ impl ConfigDocument {
             };
             let alias = rule
                 .app
+                .as_ref()
                 .map(|name| {
                     self.apps
-                        .get(&name)
+                        .get(name)
                         .ok_or_else(|| ConfigError::InvalidApp(format!("undefined alias {name:?}")))
                 })
                 .transpose()?;
-            rules.push((rule.layer, KeyRule { from, action }, rule.priority, alias));
+            rules.push(ScopedRule {
+                modifiers,
+                layer: rule.layer,
+                rule: KeyRule { from, action },
+                priority: rule.priority,
+                apps: alias.map(|alias| match platform {
+                    Platform::MacOs => alias.macos.as_slice(),
+                    Platform::Windows => alias.windows.as_slice(),
+                }),
+            });
         }
-
-        // 两端共同校验，避免仅另一平台存在的别名重叠随配置同步过去。
-        let build = |platform: &str, ids: fn(&AppAlias) -> &[String]| {
-            Engine::from_scoped_rules(rules.iter().map(|&(layer, rule, priority, alias)| {
-                ScopedRule {
-                    modifiers: Default::default(),
-                    layer,
-                    rule,
-                    priority,
-                    apps: alias.map(ids),
-                }
-            }))
-            .map_err(|error| ConfigError::Engine(format!("{platform}: {error:?}")))
-        };
-        let macos = build("macos", |alias| &alias.macos)?;
-        let windows = build("windows", |alias| &alias.windows)?;
-        let engine = if cfg!(target_os = "windows") {
-            windows
-        } else {
-            macos
-        };
-        Ok(CompiledConfig {
-            schema_version: self.schema_version,
-            profile: self.profile,
-            engine,
-        })
+        Engine::from_scoped_rules(rules)
+            .map_err(|error| ConfigError::Engine(format!("{}: {error:?}", platform.name())))
     }
 }
 
@@ -824,5 +898,136 @@ mod tests {
         assert!(!Arc::ptr_eq(&initial, &updated));
         drop(watcher);
         fs::remove_dir_all(directory).expect("remove temporary config directory");
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use keybridge_model::{InputCode, InputEvent, PressState};
+
+    const SOURCE: &str = r#"
+schema_version = 1
+profile = "shortcuts"
+[[rules]]
+from = 4
+modifiers = ["Primary"]
+action = { type = "shortcut", to = 5, modifiers = ["Shift", "Primary"] }
+"#;
+
+    #[test]
+    fn primary_compiles_both_input_and_output_on_each_target() {
+        let doc = ConfigDocument::parse(SOURCE).unwrap();
+        for (platform, primary, other) in
+            [(Platform::MacOs, 227, 224), (Platform::Windows, 224, 227)]
+        {
+            let mut engine = doc.build(platform).unwrap();
+            let event = |code| InputEvent {
+                device: DeviceId(0),
+                input: InputCode::Key(KeyCode(code)),
+                state: PressState::Down,
+                timestamp_ns: 0,
+            };
+            engine.process(event(primary)).unwrap();
+            let result = engine.process(event(4)).unwrap();
+            assert_eq!(
+                result.outputs.iter().map(|o| o.key.0).collect::<Vec<_>>(),
+                [225, 5]
+            );
+            let mut engine = doc.build(platform).unwrap();
+            engine.process(event(other)).unwrap();
+            assert_eq!(
+                engine.process(event(4)).unwrap().original,
+                keybridge_engine::OriginalDisposition::Forward
+            );
+            let mut engine =
+                ConfigDocument::parse(&SOURCE.replace("modifiers = [\"Primary\"]", ""))
+                    .unwrap()
+                    .build(platform)
+                    .unwrap();
+            let result = engine.process(event(4)).unwrap();
+            assert_eq!(result.outputs.len(), 3);
+            assert!(
+                result.outputs[..2]
+                    .iter()
+                    .any(|event| event.key == KeyCode(primary))
+            );
+            assert_eq!(result.outputs[2].key, KeyCode(5));
+        }
+    }
+
+    #[test]
+    fn invalid_shortcuts_and_platform_collisions_do_not_replace_snapshot() {
+        let store = ConfigStore::new(compile_toml(SOURCE).unwrap());
+        let before = store.snapshot();
+        for invalid in [
+            SOURCE.replace("Primary", "Primay"),
+            SOURCE.replace("Shift", "Ctrl"),
+            SOURCE.replace("Shift", "Meta"),
+            SOURCE.replace("from = 4", "from = 224"),
+            SOURCE.replace("to = 5", "to = 225"),
+            SOURCE.replace("[\"Shift\", \"Primary\"]", "[]"),
+            SOURCE
+                .replace("to = 5", "to = 4")
+                .replace("\"Shift\", ", ""),
+            SOURCE.replace("[\"Primary\"]", "[\"Alt\", \"Alt\"]"),
+        ] {
+            assert!(store.reload_toml(&invalid).is_err(), "{invalid}");
+            assert!(Arc::ptr_eq(&before, &store.snapshot()));
+        }
+        for (name, platform) in [("Ctrl", "windows"), ("Meta", "macos")] {
+            let collision = format!(
+                "{SOURCE}\n[[rules]]\nfrom=4\nmodifiers=[\"{name}\"]\naction={{type=\"key\",to=6}}"
+            );
+            let error = store.reload_toml(&collision).err().unwrap().to_string();
+            assert!(
+                error.contains(platform) && error.contains("DuplicateSource"),
+                "{error}"
+            );
+            assert!(Arc::ptr_eq(&before, &store.snapshot()));
+        }
+    }
+
+    #[test]
+    fn shortcuts_in_a_one_shot_layer_use_normalized_modifier_sets() {
+        let config = compile_toml(&format!(
+            r#"{SOURCE}
+[[rules]]
+from=6
+action={{type="one_shot", target=1}}
+[[rules]]
+layer=1
+from=4
+modifiers=["Shift","Alt"]
+action={{type="key",to=7}}
+"#
+        ))
+        .unwrap();
+        let mut engine = config.new_engine();
+        for key in [6, 230, 225] {
+            engine
+                .process(InputEvent {
+                    device: DeviceId(1),
+                    input: InputCode::Key(KeyCode(key)),
+                    state: PressState::Down,
+                    timestamp_ns: 0,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            engine.lookup_rule(DeviceId(1), KeyCode(4)).unwrap().layer,
+            Some(1)
+        );
+        let outputs = engine
+            .process(InputEvent {
+                device: DeviceId(1),
+                input: InputCode::Key(KeyCode(4)),
+                state: PressState::Down,
+                timestamp_ns: 0,
+            })
+            .unwrap()
+            .outputs;
+        assert_eq!(outputs.last().unwrap().key, KeyCode(7));
+        assert!(engine.lookup_rule(DeviceId(1), KeyCode(4)).is_none());
     }
 }
