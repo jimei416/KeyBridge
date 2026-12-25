@@ -196,11 +196,11 @@ fn run() -> Result<(), String> {
     if let Some(key) = options.explain_key {
         let config = load_and_compile_config(&config_path)?;
         let matched = config
-            .lookup_base_rule(key, options.app_id.as_deref())
+            .lookup_base_shortcut(key, &options.modifiers, options.app_id.as_deref())
             .map_err(|error| error.to_string())?;
         match matched {
             Some(rule) => println!(
-                "layer=base rule={} scope={} priority={} action={:?}",
+                "layer=base rule={} scope={} priority={} modifiers={:?} action={:?}",
                 rule.rule_number,
                 if rule.is_app_specific() {
                     "app"
@@ -208,6 +208,7 @@ fn run() -> Result<(), String> {
                     "global"
                 },
                 rule.priority,
+                rule.modifiers,
                 rule.action
             ),
             None => println!("layer=base rule=none action=forward"),
@@ -479,6 +480,7 @@ struct Options {
     config: Option<PathBuf>,
     check_config: bool,
     explain_key: Option<u16>,
+    modifiers: Vec<String>,
     app_id: Option<String>,
     diagnose: bool,
     help: bool,
@@ -490,6 +492,7 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
         config: None,
         check_config: false,
         explain_key: None,
+        modifiers: Vec::new(),
         app_id: None,
         diagnose: false,
         help: false,
@@ -512,6 +515,18 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
                     .ok_or("--explain-key requires a decimal HID usage")?;
                 options.explain_key = Some(key);
             }
+            "--modifiers" => {
+                let names = arguments
+                    .next()
+                    .filter(|arg| !arg.starts_with("--"))
+                    .ok_or("--modifiers requires a comma-separated list")?;
+                for name in names.split(',').map(str::trim) {
+                    if name.is_empty() {
+                        return Err("empty modifier name".into());
+                    }
+                    options.modifiers.push(name.to_owned());
+                }
+            }
             "--app-id" => {
                 options.app_id = Some(
                     arguments
@@ -525,6 +540,9 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
             "--help" | "-h" => options.help = true,
             _ => return Err(format!("unknown argument {argument}")),
         }
+    }
+    if !options.modifiers.is_empty() && options.explain_key.is_none() {
+        return Err("--modifiers requires --explain-key".into());
     }
     if options.app_id.is_some() && options.explain_key.is_none() {
         return Err("--app-id requires --explain-key".into());
@@ -563,7 +581,7 @@ fn print_help() {
     println!(
         "KeyBridge keyboard service\n\n\
          Usage: keybridge-daemon [--config <path>] [--check-config] [--diagnose]\n\n\
-         --explain-key <HID> [--app-id <id>]  Preview a base-layer rule offline (decimal HID)\n\
+         --explain-key <HID> [--modifiers Primary,Shift] [--app-id <id>]  Preview a base-layer rule offline (decimal HID)\n\
          --config <path>  Use a TOML configuration file\n\
          --check-config   Validate the file and exit\n\
          --diagnose       Probe configuration, permissions, devices, and backend readiness\n\
@@ -602,6 +620,26 @@ mod tests {
         assert!(parse(&["--app-id", "app.id"]).is_err());
         assert!(parse(&["--explain-key", "63", "--app-id"]).is_err());
         assert!(parse(&["--explain-key", "63", "--diagnose"]).is_err());
+    }
+
+    #[test]
+    fn previews_shortcuts_with_the_same_resolver_as_config() {
+        let parse = |args: &[&str]| parse_arguments(args.iter().map(|s| s.to_string()));
+        assert!(parse(&["--modifiers", "Shift"]).is_err());
+        assert!(parse(&["--explain-key", "64", "--modifiers", "Primary,"]).is_err());
+        assert!(parse(&["--explain-key", "64", "--modifiers", "--app-id"]).is_err());
+        let config =
+            keybridge_config::compile_toml(include_str!("../../../examples/shortcuts.toml"))
+                .unwrap();
+        let lookup = |names: &str| {
+            let opts = parse(&["--explain-key", "64", "--modifiers", names]).unwrap();
+            config.lookup_base_shortcut(opts.explain_key.unwrap(), &opts.modifiers, None)
+        };
+        assert_eq!(lookup("Primary").unwrap().unwrap().rule_number, 2);
+        assert!(lookup("Primary, Shift").unwrap().is_none());
+        assert!(lookup("Primary,Primary").is_err());
+        assert!(lookup("Unknown").is_err());
+        assert!(config.lookup_base_rule(64, None).unwrap().is_none());
     }
 
     #[test]

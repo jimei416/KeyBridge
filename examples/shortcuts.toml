@@ -1,0 +1,19 @@
+schema_version = 1
+profile = "shortcuts"
+
+# F6 → Command+C（macOS）或 Ctrl+C（Windows）
+[[rules]]
+from = 63
+action = { type = "shortcut", to = 6, modifiers = ["Primary"] }
+
+# Primary+F7 → Primary+Shift+P
+[[rules]]
+from = 64
+modifiers = ["Primary"]
+action = { type = "shortcut", to = 19, modifiers = ["Primary", "Shift"] }
+
+# Alt+F8 → Esc。松开 F8 时，仍按住的 Alt 会恢复。
+[[rules]]
+from = 65
+modifiers = ["Alt"]
+action = { type = "key", to = 41 }
