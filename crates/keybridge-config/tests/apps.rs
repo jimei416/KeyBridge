@@ -186,3 +186,32 @@ action={type="key",to=11}
     // 编辑器无法进入只在浏览器有入口的层。
     assert!(compile_toml(&CONFIG.replace("layer = 1", "layer = 1\napp = \"editor\"")).is_err());
 }
+
+#[test]
+fn offline_preview_matches_example_and_keeps_the_snapshot_global() {
+    let config = compile_toml(include_str!("../../../examples/apps.toml")).unwrap();
+    let ids = if cfg!(target_os = "windows") {
+        ["msedge.exe", "Code.exe", "chrome.exe"]
+    } else {
+        [
+            "com.apple.Safari",
+            "com.microsoft.VSCode",
+            "com.google.Chrome",
+        ]
+    };
+    for (i, id) in ids.iter().enumerate() {
+        let rule = config.lookup_base_rule(63, Some(id)).unwrap().unwrap();
+        assert_eq!(rule.rule_number, i + 2);
+        assert!(rule.is_app_specific());
+    }
+    assert_eq!(
+        config
+            .engine
+            .lookup_rule(DeviceId(0), KeyCode(63))
+            .unwrap()
+            .rule_number,
+        1
+    );
+    assert!(config.lookup_base_rule(4, None).unwrap().is_none());
+    assert!(config.lookup_base_rule(0, None).is_err());
+}

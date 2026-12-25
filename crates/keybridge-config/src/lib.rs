@@ -21,7 +21,7 @@ use arc_swap::ArcSwap;
 use keybridge_engine::{
     Engine, KeyMapping, KeyRule, LayerMode, MappingAction, ScopedRule, TapHoldMapping,
 };
-use keybridge_model::KeyCode;
+use keybridge_model::{DeviceId, KeyCode};
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 
@@ -37,6 +37,20 @@ impl CompiledConfig {
     /// Creates a fresh runtime engine from this validated rule set.
     pub fn new_engine(&self) -> Engine {
         self.engine.clone()
+    }
+
+    /// 用独立前台快照查询新引擎的基础层，不依赖平台监听或输入权限。
+    pub fn lookup_base_rule(
+        &self,
+        key: u16,
+        app: Option<&str>,
+    ) -> Result<Option<keybridge_engine::RuleMatch>, ConfigError> {
+        let key = valid_key_code("from", key)?;
+        let mut engine = self.new_engine();
+        if let Some(foreground) = engine.bind_foreground() {
+            foreground.publish(app);
+        }
+        Ok(engine.lookup_rule(DeviceId(0), key))
     }
 }
 

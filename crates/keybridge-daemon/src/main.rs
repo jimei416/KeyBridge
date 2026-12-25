@@ -193,6 +193,27 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let config_path = options.config.unwrap_or_else(default_config_path);
+    if let Some(key) = options.explain_key {
+        let config = load_and_compile_config(&config_path)?;
+        let matched = config
+            .lookup_base_rule(key, options.app_id.as_deref())
+            .map_err(|error| error.to_string())?;
+        match matched {
+            Some(rule) => println!(
+                "layer=base rule={} scope={} priority={} action={:?}",
+                rule.rule_number,
+                if rule.is_app_specific() {
+                    "app"
+                } else {
+                    "global"
+                },
+                rule.priority,
+                rule.action
+            ),
+            None => println!("layer=base rule=none action=forward"),
+        }
+        return Ok(());
+    }
     if options.check_config {
         let config = load_and_compile_config(&config_path)?;
         println!(
@@ -457,6 +478,8 @@ struct Options {
     caps_lock_via_f18: bool,
     config: Option<PathBuf>,
     check_config: bool,
+    explain_key: Option<u16>,
+    app_id: Option<String>,
     diagnose: bool,
     help: bool,
 }
@@ -466,6 +489,8 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
         caps_lock_via_f18: false,
         config: None,
         check_config: false,
+        explain_key: None,
+        app_id: None,
         diagnose: false,
         help: false,
     };
@@ -480,11 +505,34 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
             }
             #[cfg(target_os = "macos")]
             "--caps-lock-via-f18" => options.caps_lock_via_f18 = true,
+            "--explain-key" => {
+                let key = arguments
+                    .next()
+                    .and_then(|arg| arg.parse().ok())
+                    .ok_or("--explain-key requires a decimal HID usage")?;
+                options.explain_key = Some(key);
+            }
+            "--app-id" => {
+                options.app_id = Some(
+                    arguments
+                        .next()
+                        .filter(|id| !id.trim().is_empty() && !id.starts_with("--"))
+                        .ok_or("--app-id requires a bundle ID or executable name")?,
+                );
+            }
             "--check-config" => options.check_config = true,
             "--diagnose" => options.diagnose = true,
             "--help" | "-h" => options.help = true,
             _ => return Err(format!("unknown argument {argument}")),
         }
+    }
+    if options.app_id.is_some() && options.explain_key.is_none() {
+        return Err("--app-id requires --explain-key".into());
+    }
+    if options.explain_key.is_some()
+        && (options.check_config || options.diagnose || options.caps_lock_via_f18)
+    {
+        return Err("--explain-key cannot be combined with other modes".into());
     }
     Ok(options)
 }
@@ -515,6 +563,7 @@ fn print_help() {
     println!(
         "KeyBridge keyboard service\n\n\
          Usage: keybridge-daemon [--config <path>] [--check-config] [--diagnose]\n\n\
+         --explain-key <HID> [--app-id <id>]  Preview a base-layer rule offline (decimal HID)\n\
          --config <path>  Use a TOML configuration file\n\
          --check-config   Validate the file and exit\n\
          --diagnose       Probe configuration, permissions, devices, and backend readiness\n\
@@ -541,6 +590,18 @@ mod tests {
         );
         assert!(options.check_config);
         assert!(options.diagnose);
+    }
+
+    #[test]
+    fn parses_offline_preview_without_starting_a_backend() {
+        let parse = |args: &[&str]| parse_arguments(args.iter().map(|s| s.to_string()));
+        let options = parse(&["--explain-key", "63", "--app-id", "app.id"]).unwrap();
+        assert_eq!(options.explain_key, Some(63));
+        assert_eq!(options.app_id.as_deref(), Some("app.id"));
+        assert!(parse(&["--explain-key", "F6"]).is_err());
+        assert!(parse(&["--app-id", "app.id"]).is_err());
+        assert!(parse(&["--explain-key", "63", "--app-id"]).is_err());
+        assert!(parse(&["--explain-key", "63", "--diagnose"]).is_err());
     }
 
     #[test]

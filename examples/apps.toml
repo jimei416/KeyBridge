@@ -1,0 +1,38 @@
+schema_version = 1
+profile = "apps"
+
+[apps.browser]
+macos = ["com.apple.Safari", "com.google.Chrome"]
+windows = ["msedge.exe", "chrome.exe"]
+
+[apps.editor]
+macos = ["com.microsoft.VSCode"]
+windows = ["Code.exe"]
+
+[apps.chrome]
+macos = ["com.google.Chrome"]
+windows = ["chrome.exe"]
+
+# F6 在其他应用输出 Esc。
+[[rules]]
+from = 63
+action = { type = "key", to = 41 }
+
+# Safari 和 Edge 输出 Home，Chrome 由下方更高优先级的规则覆盖。
+[[rules]]
+app = "browser"
+from = 63
+action = { type = "key", to = 74 }
+
+# VS Code 输出 End。
+[[rules]]
+app = "editor"
+from = 63
+action = { type = "key", to = 77 }
+
+# Chrome 同时属于 browser 和 chrome，优先级 10 高于默认的 0，输出 Page Down。
+[[rules]]
+app = "chrome"
+priority = 10
+from = 63
+action = { type = "key", to = 78 }
