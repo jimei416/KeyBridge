@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -17,7 +18,9 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use keybridge_engine::{Engine, KeyMapping, KeyRule, LayerMode, MappingAction, TapHoldMapping};
+use keybridge_engine::{
+    Engine, KeyMapping, KeyRule, LayerMode, MappingAction, ScopedRule, TapHoldMapping,
+};
 use keybridge_model::KeyCode;
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -299,6 +302,7 @@ pub enum ConfigError {
     Parse(String),
     UnsupportedSchemaVersion(u32),
     EmptyProfile,
+    InvalidApp(String),
     InvalidKeyCode { field: &'static str, value: u16 },
     ZeroTimeout { from: u16 },
     TimeoutOverflow { from: u16 },
@@ -312,6 +316,7 @@ impl std::fmt::Display for ConfigError {
             Self::UnsupportedSchemaVersion(version) => {
                 write!(formatter, "unsupported schema version {version}")
             }
+            Self::InvalidApp(reason) => write!(formatter, "invalid app alias: {reason}"),
             Self::EmptyProfile => formatter.write_str("profile name must not be empty"),
             Self::InvalidKeyCode { field, value } => {
                 write!(formatter, "invalid HID key code {value} in {field}")
@@ -339,12 +344,57 @@ pub struct ConfigDocument {
     pub schema_version: u32,
     pub profile: String,
     #[serde(default)]
+    pub apps: BTreeMap<String, AppAlias>,
+    #[serde(default)]
     pub rules: Vec<RuleDocument>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct AppAlias {
+    #[serde(default)]
+    pub macos: Vec<String>,
+    #[serde(default)]
+    pub windows: Vec<String>,
+}
+
+impl AppAlias {
+    fn validate(&self, name: &str) -> Result<(), ConfigError> {
+        if name.is_empty()
+            || name.trim() != name
+            || name.chars().any(char::is_control)
+            || (self.macos.is_empty() && self.windows.is_empty())
+        {
+            return Err(ConfigError::InvalidApp(format!(
+                "{name:?} requires a name and at least one application"
+            )));
+        }
+        for (platform, values) in [("macos", &self.macos), ("windows", &self.windows)] {
+            let mut seen = HashSet::new();
+            for id in values {
+                if id.is_empty()
+                    || id.trim() != id
+                    || id.chars().any(char::is_control)
+                    || id.contains(['/', '\\', ':', '*', '?'])
+                    || (platform == "macos" && id.chars().any(char::is_whitespace))
+                    || !seen.insert(id.to_lowercase())
+                {
+                    return Err(ConfigError::InvalidApp(format!(
+                        "apps.{name}.{platform}: invalid or duplicate identifier {id:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RuleDocument {
+    pub app: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
     pub layer: Option<u8>,
     pub from: u16,
     pub action: ActionDocument,
@@ -408,6 +458,9 @@ impl ConfigDocument {
         if self.profile.trim().is_empty() {
             return Err(ConfigError::EmptyProfile);
         }
+        for (name, alias) in &self.apps {
+            alias.validate(name)?;
+        }
         let mut rules = Vec::with_capacity(self.rules.len());
         for rule in self.rules {
             let from = valid_key_code("from", rule.from)?;
@@ -454,11 +507,36 @@ impl ConfigDocument {
                     })
                 }
             };
-            rules.push((rule.layer, KeyRule { from, action }));
+            let alias = rule
+                .app
+                .map(|name| {
+                    self.apps
+                        .get(&name)
+                        .ok_or_else(|| ConfigError::InvalidApp(format!("undefined alias {name:?}")))
+                })
+                .transpose()?;
+            rules.push((rule.layer, KeyRule { from, action }, rule.priority, alias));
         }
 
-        let engine = Engine::from_layered_rules(rules)
-            .map_err(|error| ConfigError::Engine(format!("{error:?}")))?;
+        // 两端共同校验，避免仅另一平台存在的别名重叠随配置同步过去。
+        let build = |platform: &str, ids: fn(&AppAlias) -> &[String]| {
+            Engine::from_scoped_rules(rules.iter().map(|&(layer, rule, priority, alias)| {
+                ScopedRule {
+                    layer,
+                    rule,
+                    priority,
+                    apps: alias.map(ids),
+                }
+            }))
+            .map_err(|error| ConfigError::Engine(format!("{platform}: {error:?}")))
+        };
+        let macos = build("macos", |alias| &alias.macos)?;
+        let windows = build("windows", |alias| &alias.windows)?;
+        let engine = if cfg!(target_os = "windows") {
+            windows
+        } else {
+            macos
+        };
         Ok(CompiledConfig {
             schema_version: self.schema_version,
             profile: self.profile,
