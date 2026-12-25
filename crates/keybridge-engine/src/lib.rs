@@ -132,6 +132,11 @@ impl Engine {
         })
     }
 
+    /// 平台适配层据此决定是否需要启用特定输入路径。
+    pub fn maps_source(&self, key: KeyCode) -> bool {
+        self.mappings.contains_key(&key)
+    }
+
     pub fn process(&mut self, event: InputEvent) -> Result<ProcessResult, EngineStateError> {
         if self.paused {
             let InputCode::Key(key) = event.input else {

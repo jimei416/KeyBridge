@@ -8,6 +8,8 @@
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "macos")]
+mod caps_lock;
+#[cfg(target_os = "macos")]
 mod ffi;
 mod lifecycle;
 
@@ -117,8 +119,8 @@ mod platform {
     };
     use core_graphics::{
         event::{
-            CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-            CGEventType, CallbackResult, EventField,
+            CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+            CGEventTapPlacement, CGEventType, CallbackResult, EventField,
         },
         event_source::{CGEventSource, CGEventSourceStateID},
     };
@@ -131,6 +133,18 @@ mod platform {
     };
     use keybridge_engine::{Engine, OriginalDisposition};
     use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
+
+    use super::caps_lock::CapsLockGuard;
+    const CAPS_LOCK: KeyCode = KeyCode(0x39);
+    const F18: u16 = 0x4f;
+
+    fn input_key(raw: u16, bridge: bool) -> Option<KeyCode> {
+        if bridge && raw == F18 {
+            Some(CAPS_LOCK)
+        } else {
+            mac_keycode_to_hid(raw)
+        }
+    }
 
     const DEVICE_ID: DeviceId = DeviceId(0);
     const INJECTED_EVENT_TAG: i64 = 0x4B_4252_4944_4745;
@@ -586,6 +600,7 @@ mod platform {
     }
 
     pub struct MacKeyboardBackend {
+        bridge: bool,
         engine: Engine,
         device: DeviceId,
     }
@@ -595,7 +610,13 @@ mod platform {
             Self {
                 engine,
                 device: DEVICE_ID,
+                bridge: false,
             }
+        }
+
+        pub fn caps_lock_via_f18(mut self, enabled: bool) -> Self {
+            self.bridge = enabled && self.engine.maps_source(CAPS_LOCK);
+            self
         }
 
         /// Creates the event tap, power notifier, and HID monitor on their owning thread.
@@ -604,6 +625,7 @@ mod platform {
         /// The returned handle exposes lock-free/snapshot health reporting and calls
         /// only thread-safe `CFRunLoopStop`/`CFRunLoopWakeUp` during shutdown.
         pub fn spawn(self) -> Result<MacKeyboardThread, MacBackendError> {
+            let bridge = self.bridge;
             let stop_requested = Arc::new(AtomicBool::new(false));
             let stop_for_thread = Arc::clone(&stop_requested);
             let health = Arc::new(MacHealthTracker::new(
@@ -622,6 +644,8 @@ mod platform {
                 .recv()
                 .map_err(|_| MacBackendError::ThreadFailed)??;
             Ok(MacKeyboardThread {
+                bridge,
+                caps_guard: None,
                 run_loop,
                 stop_requested,
                 health,
@@ -631,6 +655,8 @@ mod platform {
     }
 
     pub struct MacKeyboardThread {
+        bridge: bool,
+        caps_guard: Option<CapsLockGuard>,
         run_loop: CFRunLoop,
         stop_requested: Arc<AtomicBool>,
         health: Arc<MacHealthTracker>,
@@ -638,6 +664,19 @@ mod platform {
     }
 
     impl MacKeyboardThread {
+        /// 服务控制线程调用。禁止在输入回调或 Tap 所在的 RunLoop 上执行 hidutil。
+        pub fn sync_caps_lock(&mut self) -> Result<(), String> {
+            if !self.bridge {
+                return Ok(());
+            }
+            if self.is_finished() || !matches!(self.health().capture, super::CaptureState::Active) {
+                self.caps_guard.take();
+            } else if self.caps_guard.is_none() {
+                self.caps_guard = Some(CapsLockGuard::install()?);
+            }
+            Ok(())
+        }
+
         pub fn is_finished(&self) -> bool {
             self.thread.as_ref().is_none_or(JoinHandle::is_finished)
         }
@@ -652,6 +691,7 @@ mod platform {
         }
 
         fn request_stop(&mut self) {
+            self.caps_guard.take();
             self.stop_requested.store(true, Ordering::Release);
             // CFRunLoopStop only affects an active run. Repeat the wake while
             // the owner is entering or recreating its tap so a stop request
@@ -684,6 +724,7 @@ mod platform {
     }
 
     struct RuntimeContext {
+        bridge: bool,
         engine: RefCell<Engine>,
         output_tracker: RefCell<super::OutputTracker>,
         source: CGEventSource,
@@ -733,6 +774,7 @@ mod platform {
         health.with_lifecycle(|machine| machine.set_permissions(initial_permissions));
 
         let context = Box::new(RuntimeContext {
+            bridge: backend.bridge,
             engine: RefCell::new(backend.engine),
             output_tracker: RefCell::new(super::OutputTracker::default()),
             source,
@@ -1059,7 +1101,7 @@ mod platform {
                     event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
                 )
                 .ok()
-                .and_then(mac_keycode_to_hid) else {
+                .and_then(|raw| input_key(raw, context.bridge)) else {
                     return CallbackResult::Keep;
                 };
 
@@ -1081,7 +1123,24 @@ mod platform {
                     });
                     return CallbackResult::Keep;
                 };
-                let result = match engine_state.process(input) {
+                let escape_flags = CGEventFlags::CGEventFlagControl
+                    | CGEventFlags::CGEventFlagAlternate
+                    | CGEventFlags::CGEventFlagShift;
+                // 修饰键可能只产生 FlagsChanged。以物理 Escape 自带的标志识别紧急透传。
+                let processed = if context.bridge
+                    && keycode == KeyCode(0x29)
+                    && state == PressState::Down
+                    && !engine_state.is_paused()
+                    && event.get_flags().contains(escape_flags)
+                {
+                    Ok(keybridge_engine::ProcessResult {
+                        original: OriginalDisposition::Forward,
+                        outputs: engine_state.pause().outputs,
+                    })
+                } else {
+                    engine_state.process(input)
+                };
+                let result = match processed {
                     Ok(result) => result,
                     Err(_) => {
                         let releases = engine_state.release_all().outputs;
@@ -1129,6 +1188,13 @@ mod platform {
                         post_key_event(&context.source, proxy, output.key, output.state, false)
                     },
                 );
+                if output_ok
+                    && disposition == OriginalDisposition::Forward
+                    && (output_tracker.held.contains(&KeyCode(0xe0))
+                        || output_tracker.held.contains(&KeyCode(0xe4)))
+                {
+                    event.set_flags(event.get_flags() | CGEventFlags::CGEventFlagControl);
+                }
                 drop(output_tracker);
                 if !output_ok {
                     context.push_event(PendingEvent::Fatal {
@@ -1387,6 +1453,12 @@ mod platform {
         else {
             return false;
         };
+        if matches!(key.0, 0xe0 | 0xe4) {
+            event.set_type(CGEventType::FlagsChanged);
+            let mut flags = event.get_flags();
+            flags.set(CGEventFlags::CGEventFlagControl, state == PressState::Down);
+            event.set_flags(flags);
+        }
         event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, INJECTED_EVENT_TAG);
         if use_session_post {
             event.post(CGEventTapLocation::Session);
@@ -1399,6 +1471,15 @@ mod platform {
     #[cfg(test)]
     mod macos_tests {
         use super::*;
+
+        #[test]
+        fn bridge_reserves_f18_only_when_requested() {
+            assert_eq!(input_key(F18, false), None);
+            assert_eq!(input_key(F18, true), Some(CAPS_LOCK));
+            assert_eq!(input_key(0x0b, true), Some(KeyCode(5)));
+            let backend = MacKeyboardBackend::new(Engine::new([]).unwrap()).caps_lock_via_f18(true);
+            assert!(!backend.bridge);
+        }
 
         #[test]
         fn probe_permissions_succeeds_without_prompting() {

@@ -218,7 +218,8 @@ fn run() -> Result<(), String> {
         watcher_healthy: true,
         last_reload_error: None,
     };
-    let mut backend = start_backend(active_config.new_engine())?;
+    let launch = |engine| start_backend(engine, options.caps_lock_via_f18);
+    let mut backend = launch(active_config.new_engine())?;
     println!(
         "KeyBridge keyboard backend active, schema {}, profile {}, config {}",
         active_config.schema_version,
@@ -244,7 +245,7 @@ fn run() -> Result<(), String> {
                 if let Err(error) = backend.stop() {
                     eprintln!("previous keyboard backend stopped with an error: {error}");
                 }
-                match start_backend(replacement.new_engine()) {
+                match launch(replacement.new_engine()) {
                     Ok(restarted) => {
                         backend = restarted;
                         active_config = replacement;
@@ -257,7 +258,7 @@ fn run() -> Result<(), String> {
                     Err(error) => {
                         eprintln!("new configuration backend failed: {error}");
                         config_health.last_reload_error = Some(error);
-                        match start_backend(previous.new_engine()) {
+                        match launch(previous.new_engine()) {
                             Ok(recovered) => {
                                 backend = recovered;
                                 active_config = previous;
@@ -289,6 +290,11 @@ fn run() -> Result<(), String> {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            let RunningBackend::Mac(thread) = &mut backend;
+            thread.sync_caps_lock()?;
+        }
         let current_health = backend.health_snapshot(&config_health);
         if current_health.key != last_health_key {
             println!("{}", current_health.format_line());
@@ -400,19 +406,24 @@ fn format_mac_permissions(permissions: keybridge_macos::MacPermissionStatus) -> 
     )
 }
 
-fn start_backend(engine: keybridge_engine::Engine) -> Result<RunningBackend, String> {
+fn start_backend(
+    engine: keybridge_engine::Engine,
+    _caps_lock_via_f18: bool,
+) -> Result<RunningBackend, String> {
     #[cfg(target_os = "macos")]
     {
-        keybridge_macos::MacKeyboardBackend::new(engine)
+        let mut thread = keybridge_macos::MacKeyboardBackend::new(engine)
+            .caps_lock_via_f18(_caps_lock_via_f18)
             .spawn()
-            .map(RunningBackend::Mac)
             .map_err(|error| match error {
                 keybridge_macos::MacBackendError::PermissionDenied(perms) => format!(
                     "macOS input permissions denied (listen_event_access={}, post_event_access={}, accessibility_trusted={}). Verify with the final signed app or LaunchAgent identity, not only terminal runs",
                     perms.listen_event_access, perms.post_event_access, perms.accessibility_trusted
                 ),
                 other => format!("cannot start macOS keyboard backend: {other:?}"),
-            })
+            })?;
+        thread.sync_caps_lock()?;
+        Ok(RunningBackend::Mac(thread))
     }
     #[cfg(target_os = "windows")]
     {
@@ -429,6 +440,7 @@ fn start_backend(engine: keybridge_engine::Engine) -> Result<RunningBackend, Str
 }
 
 struct Options {
+    caps_lock_via_f18: bool,
     config: Option<PathBuf>,
     check_config: bool,
     diagnose: bool,
@@ -437,6 +449,7 @@ struct Options {
 
 fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
+        caps_lock_via_f18: false,
         config: None,
         check_config: false,
         diagnose: false,
@@ -451,6 +464,8 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
                     .ok_or_else(|| "--config requires a file path".to_owned())?;
                 options.config = Some(PathBuf::from(path));
             }
+            #[cfg(target_os = "macos")]
+            "--caps-lock-via-f18" => options.caps_lock_via_f18 = true,
             "--check-config" => options.check_config = true,
             "--diagnose" => options.diagnose = true,
             "--help" | "-h" => options.help = true,
@@ -489,6 +504,7 @@ fn print_help() {
          --config <path>  Use a TOML configuration file\n\
          --check-config   Validate the file and exit\n\
          --diagnose       Probe configuration, permissions, devices, and backend readiness\n\
+         --caps-lock-via-f18  macOS only: temporarily reserve F18 for Caps Lock rules\n\
          --help           Show this help"
     );
 }
