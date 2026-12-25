@@ -7,6 +7,11 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "windows")]
+mod foreground;
+#[cfg(target_os = "windows")]
+pub use foreground::diagnose_foreground;
+
 #[cfg(not(target_os = "windows"))]
 use keybridge_engine::Engine;
 #[cfg(any(target_os = "windows", test))]
@@ -189,9 +194,17 @@ mod platform {
     }
 
     fn run_hook_thread(
-        backend: WindowsKeyboardBackend,
+        mut backend: WindowsKeyboardBackend,
         ready_sender: mpsc::SyncSender<Result<u32, WindowsBackendError>>,
     ) -> Result<(), WindowsBackendError> {
+        // 独立线程处理窗口切换和进程查询，键盘 Hook 仅读原子快照。
+        let _observer = backend.engine.bind_foreground().and_then(|publisher| {
+            let observer = super::foreground::Observer::start(publisher);
+            if observer.is_none() {
+                eprintln!("foreground observer unavailable, using global rules");
+            }
+            observer
+        });
         HOOK_STATE.with(|state| {
             *state.borrow_mut() = Some(HookState {
                 engine: backend.engine,

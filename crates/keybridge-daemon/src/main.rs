@@ -378,6 +378,10 @@ fn run_diagnostics(config_path: &Path) -> Result<(), String> {
             "config=valid schema={} profile={}",
             config.schema_version, config.profile
         );
+        println!(
+            "foreground_initial={}",
+            keybridge_windows::diagnose_foreground(config.new_engine())
+        );
         println!("devices=UnsupportedByLlHook");
         println!("power_notifier=not_implemented");
         println!("event_tap=not_applicable");
