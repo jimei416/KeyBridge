@@ -10,6 +10,7 @@ impl Modifiers {
     pub const SHIFT: Self = Self(2);
     pub const ALT: Self = Self(4);
     pub const META: Self = Self(8);
+    pub(crate) const EMERGENCY: Self = Self(Self::CTRL.0 | Self::ALT.0 | Self::SHIFT.0);
 
     pub fn is_empty(self) -> bool {
         self.0 == 0

@@ -33,6 +33,13 @@ pub struct CompiledConfig {
     pub engine: Engine,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShortcutPreview {
+    Rule(keybridge_engine::RuleMatch),
+    EmergencyPause,
+    Forward,
+}
+
 impl CompiledConfig {
     /// Creates a fresh runtime engine from this validated rule set.
     pub fn new_engine(&self) -> Engine {
@@ -45,22 +52,30 @@ impl CompiledConfig {
         key: u16,
         app: Option<&str>,
     ) -> Result<Option<keybridge_engine::RuleMatch>, ConfigError> {
-        self.lookup_base_shortcut(key, &[], app)
+        Ok(match self.preview_base_shortcut(key, &[], app)? {
+            ShortcutPreview::Rule(rule) => Some(rule),
+            _ => None,
+        })
     }
 
-    pub fn lookup_base_shortcut(
+    pub fn preview_base_shortcut(
         &self,
         key: u16,
         names: &[String],
         app: Option<&str>,
-    ) -> Result<Option<keybridge_engine::RuleMatch>, ConfigError> {
+    ) -> Result<ShortcutPreview, ConfigError> {
         let key = valid_key_code("from", key)?;
         let modifiers = Platform::current().resolve(names, "query")?;
+        if Engine::is_emergency_shortcut(key, modifiers) {
+            return Ok(ShortcutPreview::EmergencyPause);
+        }
         let mut engine = self.new_engine();
         if let Some(foreground) = engine.bind_foreground() {
             foreground.publish(app);
         }
-        Ok(engine.lookup_with_modifiers(DeviceId(0), key, modifiers))
+        Ok(engine
+            .lookup_with_modifiers(DeviceId(0), key, modifiers)
+            .map_or(ShortcutPreview::Forward, ShortcutPreview::Rule))
     }
 }
 
@@ -1017,9 +1032,12 @@ action={{type="key",to=8}}
             );
             let compiled = compile_toml(&config).unwrap();
             let matched = compiled
-                .lookup_base_shortcut(6, &[source.into()], Some("editor"))
+                .preview_base_shortcut(6, &[source.into()], Some("editor"))
                 .unwrap();
-            assert_eq!(matched.is_some(), Platform::current().name() == platform);
+            assert_eq!(
+                matches!(matched, ShortcutPreview::Rule(_)),
+                Platform::current().name() == platform
+            );
             assert_eq!(
                 compiled
                     .lookup_base_rule(7, None)
@@ -1028,7 +1046,10 @@ action={{type="key",to=8}}
                     .rule_number,
                 2
             );
-            assert_eq!(compiled.engine.requires_modifiers(), matched.is_some());
+            assert_eq!(
+                compiled.engine.requires_modifiers(),
+                matches!(matched, ShortcutPreview::Rule(_))
+            );
         }
     }
 

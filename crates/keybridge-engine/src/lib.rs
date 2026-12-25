@@ -333,7 +333,10 @@ impl Engine {
                 false
             }
         };
-        if event.state == PressState::Down && self.is_emergency_escape(physical_key) {
+        if event.state == PressState::Down
+            && key == ESCAPE_KEY
+            && Self::is_emergency_shortcut(key, self.observed_modifiers(event.device).categories())
+        {
             let replay_modifiers = [
                 LEFT_CONTROL,
                 RIGHT_CONTROL,
@@ -433,20 +436,8 @@ impl Engine {
         self.paused
     }
 
-    fn is_emergency_escape(&self, escape: PhysicalKey) -> bool {
-        if escape.key != ESCAPE_KEY {
-            return false;
-        }
-        let is_down = |key| {
-            self.observed_down.contains(&PhysicalKey {
-                device: escape.device,
-                key,
-            })
-        };
-        let control_down = is_down(LEFT_CONTROL) || is_down(RIGHT_CONTROL);
-        let shift_down = is_down(LEFT_SHIFT) || is_down(RIGHT_SHIFT);
-        let alt_down = is_down(LEFT_ALT) || is_down(RIGHT_ALT);
-        control_down && shift_down && alt_down
+    pub fn is_emergency_shortcut(key: KeyCode, modifiers: Modifiers) -> bool {
+        key == ESCAPE_KEY && modifiers.without(Modifiers::META) == Modifiers::EMERGENCY
     }
 
     /// Returns whether this engine contains rules that require a timer source.
@@ -568,6 +559,9 @@ impl Engine {
         key: KeyCode,
         modifiers: Modifiers,
     ) -> Option<RuleMatch> {
+        if Self::is_emergency_shortcut(key, modifiers) {
+            return None;
+        }
         self.lookup(
             PhysicalKey { device, key },
             modifiers,

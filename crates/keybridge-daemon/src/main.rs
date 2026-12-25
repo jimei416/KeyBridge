@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use keybridge_config::{ConfigFileWatcher, WatchStatus};
+use keybridge_config::{ConfigFileWatcher, ShortcutPreview, WatchStatus};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -196,10 +196,10 @@ fn run() -> Result<(), String> {
     if let Some(key) = options.explain_key {
         let config = load_and_compile_config(&config_path)?;
         let matched = config
-            .lookup_base_shortcut(key, &options.modifiers, options.app_id.as_deref())
+            .preview_base_shortcut(key, &options.modifiers, options.app_id.as_deref())
             .map_err(|error| error.to_string())?;
         match matched {
-            Some(rule) => println!(
+            ShortcutPreview::Rule(rule) => println!(
                 "layer=base rule={} scope={} priority={} modifiers={:?} action={:?}",
                 rule.rule_number,
                 if rule.is_app_specific() {
@@ -211,7 +211,10 @@ fn run() -> Result<(), String> {
                 rule.modifiers,
                 rule.action
             ),
-            None => println!("layer=base rule=none action=forward"),
+            ShortcutPreview::Forward => println!("layer=base rule=none action=forward"),
+            ShortcutPreview::EmergencyPause => {
+                println!("layer=base rule=none action=emergency_pause")
+            }
         }
         return Ok(());
     }
@@ -592,7 +595,7 @@ fn print_help() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_arguments;
+    use super::{ShortcutPreview, parse_arguments};
 
     #[test]
     fn parses_config_and_validation_options() {
@@ -633,13 +636,38 @@ mod tests {
                 .unwrap();
         let lookup = |names: &str| {
             let opts = parse(&["--explain-key", "64", "--modifiers", names]).unwrap();
-            config.lookup_base_shortcut(opts.explain_key.unwrap(), &opts.modifiers, None)
+            config.preview_base_shortcut(opts.explain_key.unwrap(), &opts.modifiers, None)
         };
-        assert_eq!(lookup("Primary").unwrap().unwrap().rule_number, 2);
-        assert!(lookup("Primary, Shift").unwrap().is_none());
+        assert!(
+            matches!(lookup("Primary").unwrap(), ShortcutPreview::Rule(rule) if rule.rule_number == 2)
+        );
+        assert_eq!(lookup("Primary, Shift").unwrap(), ShortcutPreview::Forward);
         assert!(lookup("Primary,Primary").is_err());
         assert!(lookup("Unknown").is_err());
         assert!(config.lookup_base_rule(64, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn preview_reserves_emergency_escape_even_with_extra_meta() {
+        let config = keybridge_config::compile_toml(
+            r#"
+schema_version=1
+profile="test"
+[[rules]]
+from=41
+action={type="key",to=5}
+"#,
+        )
+        .unwrap();
+        let mut names = ["Shift", "Ctrl", "Alt"].map(String::from).to_vec();
+        for _ in 0..2 {
+            assert_eq!(
+                config.preview_base_shortcut(41, &names, None).unwrap(),
+                ShortcutPreview::EmergencyPause
+            );
+            names.push("Meta".into());
+        }
+        assert!(config.lookup_base_rule(41, None).unwrap().is_some());
     }
 
     #[test]
