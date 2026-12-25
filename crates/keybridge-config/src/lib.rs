@@ -559,13 +559,33 @@ impl ConfigDocument {
     fn build(&self, platform: Platform) -> Result<Engine, ConfigError> {
         let mut rules = Vec::with_capacity(self.rules.len());
         for (index, rule) in self.rules.iter().enumerate() {
+            let alias = rule
+                .app
+                .as_ref()
+                .map(|name| {
+                    self.apps
+                        .get(name)
+                        .ok_or_else(|| ConfigError::InvalidApp(format!("undefined alias {name:?}")))
+                })
+                .transpose()?;
+            let apps = alias.map(|alias| match platform {
+                Platform::MacOs => alias.macos.as_slice(),
+                Platform::Windows => alias.windows.as_slice(),
+            });
+            // 空作用域仍保留规则序号。仅在有匹配应用的平台展开 Primary，
+            // 避免 macOS 专属的 Ctrl → Primary 在 Windows 被误判为恒等映射。
+            let resolver = match (platform, apps) {
+                (Platform::MacOs, Some([])) => Platform::Windows,
+                (Platform::Windows, Some([])) => Platform::MacOs,
+                _ => platform,
+            };
             let field = format!("rule {}", index + 1);
-            let modifiers = platform.resolve(&rule.modifiers, &field)?;
+            let modifiers = resolver.resolve(&rule.modifiers, &field)?;
             let from = valid_key_code("from", rule.from)?;
             let action = match rule.action {
                 ActionDocument::Shortcut { to, ref modifiers } => MappingAction::Shortcut {
                     key: valid_key_code("to", to)?,
-                    modifiers: platform.resolve(modifiers, &format!("{field} action"))?,
+                    modifiers: resolver.resolve(modifiers, &format!("{field} action"))?,
                 },
                 ActionDocument::OnRelease { to } => {
                     MappingAction::OnRelease(valid_key_code("to", to)?)
@@ -609,24 +629,12 @@ impl ConfigDocument {
                     })
                 }
             };
-            let alias = rule
-                .app
-                .as_ref()
-                .map(|name| {
-                    self.apps
-                        .get(name)
-                        .ok_or_else(|| ConfigError::InvalidApp(format!("undefined alias {name:?}")))
-                })
-                .transpose()?;
             rules.push(ScopedRule {
                 modifiers,
                 layer: rule.layer,
                 rule: KeyRule { from, action },
                 priority: rule.priority,
-                apps: alias.map(|alias| match platform {
-                    Platform::MacOs => alias.macos.as_slice(),
-                    Platform::Windows => alias.windows.as_slice(),
-                }),
+                apps,
             });
         }
         Engine::from_scoped_rules(rules)
@@ -985,6 +993,42 @@ action = { type = "shortcut", to = 5, modifiers = ["Shift", "Primary"] }
                 "{error}"
             );
             assert!(Arc::ptr_eq(&before, &store.snapshot()));
+        }
+    }
+
+    #[test]
+    fn platform_only_alias_does_not_create_false_primary_conflicts() {
+        for (platform, source) in [("macos", "Ctrl"), ("windows", "Meta")] {
+            let config = format!(
+                r#"
+schema_version=1
+profile="targeted"
+[apps.editor]
+{platform}=["editor"]
+[[rules]]
+app="editor"
+from=6
+modifiers=["{source}"]
+action={{type="shortcut", to=6, modifiers=["Primary"]}}
+[[rules]]
+from=7
+action={{type="key",to=8}}
+"#
+            );
+            let compiled = compile_toml(&config).unwrap();
+            let matched = compiled
+                .lookup_base_shortcut(6, &[source.into()], Some("editor"))
+                .unwrap();
+            assert_eq!(matched.is_some(), Platform::current().name() == platform);
+            assert_eq!(
+                compiled
+                    .lookup_base_rule(7, None)
+                    .unwrap()
+                    .unwrap()
+                    .rule_number,
+                2
+            );
+            assert_eq!(compiled.engine.requires_modifiers(), matched.is_some());
         }
     }
 
