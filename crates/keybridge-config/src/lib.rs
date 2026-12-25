@@ -353,6 +353,9 @@ pub struct RuleDocument {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionDocument {
+    OnRelease {
+        to: u16,
+    },
     Momentary {
         target: u8,
     },
@@ -409,6 +412,9 @@ impl ConfigDocument {
         for rule in self.rules {
             let from = valid_key_code("from", rule.from)?;
             let action = match rule.action {
+                ActionDocument::OnRelease { to } => {
+                    MappingAction::OnRelease(valid_key_code("to", to)?)
+                }
                 ActionDocument::Momentary { target } => MappingAction::Layer {
                     target,
                     mode: LayerMode::Momentary,

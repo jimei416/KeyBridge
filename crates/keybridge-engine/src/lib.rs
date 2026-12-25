@@ -31,6 +31,7 @@ pub enum LayerMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MappingAction {
+    OnRelease(KeyCode),
     Layer {
         target: u8,
         mode: LayerMode,
@@ -132,6 +133,7 @@ pub struct Engine {
     layers: HashMap<u8, HashMap<KeyCode, MappingAction>>,
     active_layers: Vec<ActiveLayer>,
     layer_keys: HashSet<PhysicalKey>,
+    release_actions: HashMap<PhysicalKey, KeyCode>,
     active_mappings: HashMap<PhysicalKey, KeyCode>,
     pending_tap_holds: HashMap<PhysicalKey, PendingTapHold>,
     output_holders: HashMap<KeyCode, usize>,
@@ -203,6 +205,7 @@ impl Engine {
             mappings,
             layers,
             layer_keys: HashSet::new(),
+            release_actions: HashMap::new(),
             active_layers: Vec::new(),
             active_mappings: HashMap::new(),
             pending_tap_holds: HashMap::new(),
@@ -337,6 +340,7 @@ impl Engine {
             .keys()
             .chain(self.pending_tap_holds.keys())
             .chain(self.layer_keys.iter())
+            .chain(self.release_actions.keys())
             .copied()
             .collect::<Vec<_>>();
         self.paused = true;
@@ -401,6 +405,7 @@ impl Engine {
         self.active_layers
             .retain(|entry| entry.source.device != device);
         self.layer_keys.retain(|key| key.device != device);
+        self.release_actions.retain(|key, _| key.device != device);
         self.observed_down
             .retain(|physical_key| physical_key.device != device);
         self.paused_suppressed_keys
@@ -447,6 +452,7 @@ impl Engine {
             .collect();
         self.active_layers.clear();
         self.layer_keys.clear();
+        self.release_actions.clear();
         self.active_mappings.clear();
         self.pending_tap_holds.clear();
         self.output_holders.clear();
@@ -456,7 +462,9 @@ impl Engine {
     }
 
     fn is_control_down(&self, key: PhysicalKey) -> bool {
-        self.layer_keys.contains(&key) || self.pending_tap_holds.contains_key(&key)
+        self.layer_keys.contains(&key)
+            || self.release_actions.contains_key(&key)
+            || self.pending_tap_holds.contains_key(&key)
     }
 
     fn activate(&mut self, source: PhysicalKey, target: u8, mode: LayerMode) {
@@ -562,6 +570,10 @@ impl Engine {
                 );
                 Ok(suppress_with(Vec::new()))
             }
+            MappingAction::OnRelease(output_key) => {
+                self.release_actions.insert(physical_key, output_key);
+                Ok(suppress_with(Vec::new()))
+            }
             MappingAction::Key(output_key) => self.press_output(physical_key, output_key),
             MappingAction::TapHold(config) => {
                 let deadline_ns = timestamp_ns.saturating_add(config.timeout_ns);
@@ -588,14 +600,22 @@ impl Engine {
                 .retain(|entry| entry.mode != LayerMode::Momentary || entry.source != physical_key);
             return Ok(suppress_with(Vec::new()));
         }
-        if let Some(pending) = self.pending_tap_holds.remove(&physical_key) {
-            return Ok(suppress_with(vec![
+        if let Some(tap) = self.release_actions.remove(&physical_key).or_else(|| {
+            self.pending_tap_holds
+                .remove(&physical_key)
+                .map(|pending| pending.tap)
+        }) {
+            // 其他规则仍在持有目标时，不能用瞬时按键提前释放它。
+            if self.output_holders.contains_key(&tap) {
+                return Ok(suppress_with(Vec::new()));
+            }
+            return Ok(suppress_with([
                 OutputKeyEvent {
-                    key: pending.tap,
+                    key: tap,
                     state: PressState::Down,
                 },
                 OutputKeyEvent {
-                    key: pending.tap,
+                    key: tap,
                     state: PressState::Up,
                 },
             ]));
