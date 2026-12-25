@@ -122,6 +122,7 @@ mod tests {
     fn private_notifications_publish_clear_and_unregister() {
         autoreleasepool(|_| {
             let mut engine = Engine::from_scoped_rules([ScopedRule {
+                modifiers: Default::default(),
                 layer: None,
                 rule: KeyRule {
                     from: KeyCode(4),

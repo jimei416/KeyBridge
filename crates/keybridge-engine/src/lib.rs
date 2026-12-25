@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+mod modifiers;
 mod rules;
+pub use modifiers::{ModifierKeys, Modifiers};
 
 use rules::Rules;
 pub use rules::{Foreground, RuleMatch, ScopedRule};
@@ -50,6 +52,10 @@ pub enum MappingAction {
         timeout_ns: u64,
         hold_on_other_key: bool,
     },
+    Shortcut {
+        key: KeyCode,
+        modifiers: Modifiers,
+    },
     Key(KeyCode),
     TapHold(TapHoldMapping),
 }
@@ -68,6 +74,7 @@ pub enum MappingError {
     DuplicateLayerSource(u8, KeyCode),
     LayerControlConflict(KeyCode),
     IdentityMapping(KeyCode),
+    InvalidShortcut(KeyCode),
     ZeroTapHoldTimeout(KeyCode),
 }
 
@@ -130,6 +137,13 @@ struct PendingTapHold {
     hold_on_other_key: bool,
 }
 
+#[derive(Clone, Copy)]
+struct HeldOutput {
+    key: KeyCode,
+    modifiers: ModifierKeys,
+    masked: ModifierKeys,
+}
+
 /// Applies keyboard mappings and tracks output keys held by each device.
 ///
 /// The mapping selected on key-down is stored until the matching key-up. This
@@ -143,7 +157,9 @@ pub struct Engine {
     active_layers: Vec<ActiveLayer>,
     layer_keys: HashSet<PhysicalKey>,
     release_actions: HashMap<PhysicalKey, KeyCode>,
-    active_mappings: HashMap<PhysicalKey, KeyCode>,
+    active_mappings: HashMap<PhysicalKey, HeldOutput>,
+    // 原本应由系统收到的物理修饰键。与被映射的输入和虚拟输出分开记录。
+    forwarded: HashMap<DeviceId, ModifierKeys>,
     pending_tap_holds: HashMap<PhysicalKey, PendingTapHold>,
     output_holders: HashMap<KeyCode, usize>,
     observed_down: HashSet<PhysicalKey>,
@@ -169,6 +185,7 @@ impl Engine {
         Self::from_scoped_rules(rules.into_iter().map(|(layer, rule)| ScopedRule {
             layer,
             rule,
+            modifiers: Modifiers::default(),
             priority: 0,
             apps: None,
         }))
@@ -184,6 +201,7 @@ impl Engine {
             release_actions: HashMap::new(),
             active_layers: Vec::new(),
             active_mappings: HashMap::new(),
+            forwarded: HashMap::new(),
             pending_tap_holds: HashMap::new(),
             output_holders: HashMap::new(),
             observed_down: HashSet::new(),
@@ -203,7 +221,74 @@ impl Engine {
         self.rules.bind(self.foreground.clone())
     }
 
+    pub fn requires_modifiers(&self) -> bool {
+        self.rules.needs_modifiers
+    }
+
+    /// 后端启动时只登记已经按住的修饰键，避免重载时把它们当作新映射。
+    pub fn seed_modifiers(&mut self, device: DeviceId, keys: ModifierKeys) {
+        self.forwarded.insert(device, keys);
+        self.observed_down
+            .extend(keys.keys().map(|key| PhysicalKey { device, key }));
+    }
+
+    pub fn physical_modifiers(&self) -> ModifierKeys {
+        self.forwarded
+            .values()
+            .copied()
+            .fold(ModifierKeys::default(), ModifierKeys::union)
+    }
+
+    fn input_modifiers(&self, device: DeviceId) -> Modifiers {
+        self.observed_down
+            .iter()
+            .filter(|key| key.device == device)
+            .fold(ModifierKeys::default(), |keys, source| {
+                keys.with(source.key, PressState::Down)
+            })
+            .categories()
+    }
+
+    // 同一修饰键可同时由多个组合、Tap-Hold 和物理键持有。
+    fn visible_modifiers(&self) -> ModifierKeys {
+        let mut keys = ModifierKeys::default();
+        for (&device, &physical) in &self.forwarded {
+            let mut visible = physical;
+            for (source, held) in &self.active_mappings {
+                if source.device == device {
+                    visible = visible.without(held.masked);
+                }
+            }
+            keys = keys.union(visible);
+        }
+        for held in self.active_mappings.values() {
+            keys = keys.union(held.modifiers).with(held.key, PressState::Down);
+        }
+        keys
+    }
+
     pub fn process(&mut self, event: InputEvent) -> Result<ProcessResult, EngineStateError> {
+        let mut result = self.process_input(event)?;
+        if let InputCode::Key(key @ KeyCode(0xe0..=0xe7)) = event.input {
+            if result.original == OriginalDisposition::Forward {
+                let before = self.visible_modifiers();
+                let physical = self.forwarded.entry(event.device).or_default();
+                let known = physical.contains(key);
+                *physical = physical.with(key, event.state);
+                let visible = self.visible_modifiers().contains(key);
+                if match event.state {
+                    PressState::Down => !visible || (!known && before.contains(key)),
+                    PressState::Up => visible || (known && !before.contains(key)),
+                } {
+                    // 虚拟键仍按住或输入修饰键被组合占用，不能让物理松开打断它。
+                    result.original = OriginalDisposition::Suppress;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn process_input(&mut self, event: InputEvent) -> Result<ProcessResult, EngineStateError> {
         if self.paused {
             let InputCode::Key(key) = event.input else {
                 return Ok(forward_original());
@@ -325,8 +410,9 @@ impl Engine {
             .copied()
             .collect::<Vec<_>>();
         self.paused = true;
-        self.observed_down.clear();
+        let forwarded = self.forwarded.clone();
         let released = self.release_all();
+        self.forwarded = forwarded;
         self.paused_suppressed_keys.extend(suppressed);
         released
     }
@@ -334,6 +420,10 @@ impl Engine {
     /// Resumes mapping after a complete configuration or lifecycle check.
     pub fn resume(&mut self) {
         self.paused = false;
+        for (&device, keys) in &self.forwarded {
+            self.observed_down
+                .extend(keys.keys().map(|key| PhysicalKey { device, key }));
+        }
         self.paused_suppressed_keys.clear();
     }
 
@@ -385,6 +475,8 @@ impl Engine {
             .retain(|physical_key| physical_key.device != device);
         self.pending_tap_holds
             .retain(|physical_key, _| physical_key.device != device);
+        let before = self.visible_modifiers();
+        self.forwarded.remove(&device);
         let physical_keys: Vec<_> = self
             .active_mappings
             .keys()
@@ -394,35 +486,35 @@ impl Engine {
         let mut outputs = Vec::new();
 
         for physical_key in physical_keys {
-            if let Some(output_key) = self.active_mappings.remove(&physical_key) {
-                let Some(holder_count) = self.output_holders.get_mut(&output_key) else {
-                    continue;
-                };
-                *holder_count -= 1;
-                if *holder_count == 0 {
-                    self.output_holders.remove(&output_key);
-                    outputs.push(OutputKeyEvent {
-                        key: output_key,
-                        state: PressState::Up,
-                    });
+            if let Some(held) = self.active_mappings.remove(&physical_key) {
+                if let Ok(Some(output)) = self.release_main(held.key) {
+                    outputs.push(output);
                 }
             }
         }
-
+        transition_modifiers(before, self.visible_modifiers(), &mut outputs);
         ReleaseResult { outputs }
     }
 
     /// Releases all currently held mapped outputs and clears device state.
     pub fn release_all(&mut self) -> ReleaseResult {
-        let outputs = self
+        let mut outputs: Vec<_> = self
             .output_holders
             .keys()
             .copied()
+            .filter(|key| !matches!(key.0, 0xe0..=0xe7))
             .map(|key| OutputKeyEvent {
                 key,
                 state: PressState::Up,
             })
             .collect();
+        outputs.sort_unstable_by_key(|output| output.key);
+        transition_modifiers(
+            self.visible_modifiers(),
+            self.physical_modifiers(),
+            &mut outputs,
+        );
+        self.forwarded.clear();
         self.active_layers.clear();
         self.layer_keys.clear();
         self.release_actions.clear();
@@ -465,13 +557,23 @@ impl Engine {
 
     /// 只读查询当前层和前台下的规则，不消费单次层，不模拟连发、逃生或待决长按。
     pub fn lookup_rule(&self, device: DeviceId, key: KeyCode) -> Option<RuleMatch> {
+        self.lookup_with_modifiers(device, key, self.input_modifiers(device))
+    }
+
+    pub fn lookup_with_modifiers(
+        &self,
+        device: DeviceId,
+        key: KeyCode,
+        modifiers: Modifiers,
+    ) -> Option<RuleMatch> {
         self.lookup(
             PhysicalKey { device, key },
+            modifiers,
             self.foreground.load(Ordering::Acquire),
         )
     }
 
-    fn lookup(&self, key: PhysicalKey, app: usize) -> Option<RuleMatch> {
+    fn lookup(&self, key: PhysicalKey, modifiers: Modifiers, app: usize) -> Option<RuleMatch> {
         if self.paused {
             return None;
         }
@@ -481,8 +583,11 @@ impl Engine {
             .filter(|entry| {
                 entry.source.device == key.device && (entry.app == 0 || entry.app == app)
             })
-            .find_map(|entry| self.rules.lookup(Some(entry.target), key.key, app))
-            .or_else(|| self.rules.lookup(None, key.key, app))
+            .find_map(|entry| {
+                self.rules
+                    .lookup(Some(entry.target), key.key, modifiers, app)
+            })
+            .or_else(|| self.rules.lookup(None, key.key, modifiers, app))
     }
 
     fn consume_one_shot(&mut self, key: PhysicalKey, app: usize, action: Option<MappingAction>) {
@@ -520,7 +625,10 @@ impl Engine {
         physical_key: PhysicalKey,
         timestamp_ns: u64,
     ) -> Result<ProcessResult, EngineStateError> {
-        if let Some(output_key) = self.active_mappings.get(&physical_key).copied() {
+        if let Some(&HeldOutput {
+            key: output_key, ..
+        }) = self.active_mappings.get(&physical_key)
+        {
             // HID 左右 Ctrl、Shift、Alt、GUI 只需一次按下。源键连发不能重发修饰状态。
             if matches!(output_key.0, 0xe0..=0xe7) {
                 return Ok(suppress_with(Vec::new()));
@@ -537,9 +645,20 @@ impl Engine {
         }
 
         let app = self.foreground.load(Ordering::Acquire);
-        let selected = self.lookup(physical_key, app);
+        let modifiers = if self.rules.needs_modifiers {
+            self.input_modifiers(physical_key.device)
+        } else {
+            Modifiers::default()
+        };
+        let selected = self.lookup(physical_key, modifiers, app);
         self.consume_one_shot(physical_key, app, selected.map(|winner| winner.action));
-        let Some(RuleMatch { action, app, .. }) = selected else {
+        let Some(RuleMatch {
+            action,
+            app,
+            modifiers,
+            ..
+        }) = selected
+        else {
             return Ok(forward_original());
         };
 
@@ -569,7 +688,13 @@ impl Engine {
                 self.release_actions.insert(physical_key, output_key);
                 Ok(suppress_with(Vec::new()))
             }
-            MappingAction::Key(output_key) => self.press_output(physical_key, output_key),
+            MappingAction::Key(output_key) => {
+                self.press_combination(physical_key, output_key, modifiers, Modifiers::default())
+            }
+            MappingAction::Shortcut {
+                key,
+                modifiers: target,
+            } => self.press_combination(physical_key, key, modifiers, target),
             MappingAction::TapHold(config) => {
                 let deadline_ns = timestamp_ns.saturating_add(config.timeout_ns);
                 self.pending_tap_holds.insert(
@@ -601,7 +726,7 @@ impl Engine {
                 .map(|pending| pending.tap)
         }) {
             // 其他规则仍在持有目标时，不能用瞬时按键提前释放它。
-            if self.output_holders.contains_key(&tap) {
+            if self.output_holders.contains_key(&tap) || self.visible_modifiers().contains(tap) {
                 return Ok(suppress_with(Vec::new()));
             }
             return Ok(suppress_with([
@@ -616,14 +741,19 @@ impl Engine {
             ]));
         }
 
-        let Some(output_key) = self.active_mappings.get(&physical_key).copied() else {
+        if !self.active_mappings.contains_key(&physical_key) {
             // The key may have been pressed before the backend started or
             // before this mapping became active. Forwarding the unmatched up
             // avoids leaving the original physical key logically held.
             return Ok(forward_original());
-        };
+        }
 
-        self.release_output(physical_key, output_key)
+        let before = self.visible_modifiers();
+        let held = self.active_mappings.remove(&physical_key).unwrap();
+        let mut outputs = Vec::new();
+        outputs.extend(self.release_main(held.key)?);
+        transition_modifiers(before, self.visible_modifiers(), &mut outputs);
+        Ok(suppress_with(outputs))
     }
 
     fn expire_until(&mut self, timestamp_ns: u64) -> Result<ProcessResult, EngineStateError> {
@@ -667,57 +797,107 @@ impl Engine {
         physical_key: PhysicalKey,
         output_key: KeyCode,
     ) -> Result<ProcessResult, EngineStateError> {
-        let current_holders = self.output_holders.get(&output_key).copied().unwrap_or(0);
-        let next_holders = current_holders
-            .checked_add(1)
-            .ok_or(EngineStateError::OutputReferenceCountOverflow(output_key))?;
-
-        self.active_mappings.insert(physical_key, output_key);
-        self.output_holders.insert(output_key, next_holders);
-
-        Ok(suppress_with((current_holders == 0).then_some(
-            OutputKeyEvent {
-                key: output_key,
-                state: PressState::Down,
-            },
-        )))
+        self.press_combination(
+            physical_key,
+            output_key,
+            Modifiers::default(),
+            Modifiers::default(),
+        )
     }
 
-    fn release_output(
+    fn press_combination(
         &mut self,
-        physical_key: PhysicalKey,
-        output_key: KeyCode,
+        source: PhysicalKey,
+        key: KeyCode,
+        input: Modifiers,
+        target: Modifiers,
     ) -> Result<ProcessResult, EngineStateError> {
-        let current_holders = self
-            .output_holders
-            .get(&output_key)
-            .copied()
-            .ok_or(EngineStateError::MissingOutputReference(output_key))?;
-
-        if current_holders == 0 {
-            return Err(EngineStateError::MissingOutputReference(output_key));
+        let before = self.visible_modifiers();
+        let holders = self.output_holders.entry(key).or_default();
+        *holders = holders
+            .checked_add(1)
+            .ok_or(EngineStateError::OutputReferenceCountOverflow(key))?;
+        let first = *holders == 1;
+        self.active_mappings.insert(
+            source,
+            HeldOutput {
+                key,
+                modifiers: target.select(before),
+                masked: input.without(target).both_sides(),
+            },
+        );
+        let mut outputs = Vec::new();
+        transition_modifiers(before, self.visible_modifiers(), &mut outputs);
+        if first && !matches!(key.0, 0xe0..=0xe7) {
+            outputs.push(OutputKeyEvent {
+                key,
+                state: PressState::Down,
+            });
         }
+        Ok(suppress_with(outputs))
+    }
 
-        self.active_mappings.remove(&physical_key);
-
-        let output = if current_holders == 1 {
-            self.output_holders.remove(&output_key);
-            Some(OutputKeyEvent {
-                key: output_key,
-                state: PressState::Up,
-            })
-        } else {
-            self.output_holders.insert(output_key, current_holders - 1);
-            None
-        };
-
-        Ok(suppress_with(output))
+    fn release_main(&mut self, key: KeyCode) -> Result<Option<OutputKeyEvent>, EngineStateError> {
+        let holders = self
+            .output_holders
+            .get_mut(&key)
+            .ok_or(EngineStateError::MissingOutputReference(key))?;
+        *holders = holders
+            .checked_sub(1)
+            .ok_or(EngineStateError::MissingOutputReference(key))?;
+        if *holders != 0 {
+            return Ok(None);
+        }
+        self.output_holders.remove(&key);
+        Ok((!matches!(key.0, 0xe0..=0xe7)).then_some(OutputKeyEvent {
+            key,
+            state: PressState::Up,
+        }))
     }
 }
 
-fn validate_action(source: KeyCode, action: MappingAction) -> Result<(), MappingError> {
+fn transition_modifiers(
+    before: ModifierKeys,
+    after: ModifierKeys,
+    outputs: &mut Vec<OutputKeyEvent>,
+) {
+    if before == after {
+        return;
+    }
+    outputs.extend(
+        before
+            .without(after)
+            .keys()
+            .rev()
+            .map(|key| OutputKeyEvent {
+                key,
+                state: PressState::Up,
+            }),
+    );
+    outputs.extend(after.without(before).keys().map(|key| OutputKeyEvent {
+        key,
+        state: PressState::Down,
+    }));
+}
+
+fn validate_action(
+    source: KeyCode,
+    input: Modifiers,
+    action: MappingAction,
+) -> Result<(), MappingError> {
+    if !input.is_empty() && matches!(source.0, 0xe0..=0xe7) {
+        return Err(MappingError::InvalidShortcut(source));
+    }
     match action {
-        MappingAction::Key(output) if source == output => {
+        MappingAction::Shortcut { key, modifiers }
+            if modifiers.is_empty() || matches!(key.0, 0xe0..=0xe7) =>
+        {
+            Err(MappingError::InvalidShortcut(source))
+        }
+        MappingAction::Shortcut { key, modifiers } if key == source && modifiers == input => {
+            Err(MappingError::IdentityMapping(source))
+        }
+        MappingAction::Key(output) if source == output && input.is_empty() => {
             Err(MappingError::IdentityMapping(source))
         }
         MappingAction::TapLayer { timeout_ns: 0, .. } => {

@@ -536,6 +536,7 @@ impl ConfigDocument {
         let build = |platform: &str, ids: fn(&AppAlias) -> &[String]| {
             Engine::from_scoped_rules(rules.iter().map(|&(layer, rule, priority, alias)| {
                 ScopedRule {
+                    modifiers: Default::default(),
                     layer,
                     rule,
                     priority,

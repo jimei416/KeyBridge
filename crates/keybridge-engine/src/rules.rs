@@ -1,6 +1,6 @@
 //! 不可变规则索引。应用标识仅在编译和前台切换时解析，输入线程只读取数字 ID。
 
-use super::{KeyCode, KeyRule, MappingAction, MappingError, validate_action};
+use super::{KeyCode, KeyRule, MappingAction, MappingError, Modifiers, validate_action};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -14,6 +14,7 @@ const GLOBAL: usize = 0;
 #[derive(Clone, Copy)]
 pub struct ScopedRule<'a> {
     pub layer: Option<u8>,
+    pub modifiers: Modifiers,
     pub rule: KeyRule,
     pub priority: i32,
     /// None 表示全局，空列表表示此平台没有匹配项。
@@ -25,6 +26,7 @@ pub struct RuleMatch {
     /// 从 1 开始的配置规则序号。
     pub rule_number: usize,
     pub layer: Option<u8>,
+    pub modifiers: Modifiers,
     pub priority: i32,
     pub action: MappingAction,
     pub(crate) app: usize,
@@ -53,12 +55,13 @@ impl Foreground {
     }
 }
 
-type Slot = (Option<u8>, KeyCode, usize);
+type Slot = (Option<u8>, KeyCode, Modifiers, usize);
 
 #[derive(Default)]
 pub(crate) struct Rules {
     apps: Arc<HashMap<String, usize>>,
     winners: HashMap<Slot, RuleMatch>,
+    pub(crate) needs_modifiers: bool,
 }
 
 impl Rules {
@@ -72,13 +75,14 @@ impl Rules {
             index,
             ScopedRule {
                 layer,
+                modifiers,
                 rule,
                 priority,
                 apps,
             },
         ) in rules.into_iter().enumerate()
         {
-            validate_action(rule.from, rule.action)?;
+            validate_action(rule.from, modifiers, rule.action)?;
             if layer == Some(0) {
                 return Err(MappingError::InvalidLayer(0));
             }
@@ -93,7 +97,7 @@ impl Rules {
                 }
             }
             let mut insert = |app| {
-                let slot = (layer, rule.from, app);
+                let slot = (layer, rule.from, modifiers, app);
                 // 已被高优先级覆盖的两条低优先级规则也不能同分。
                 if !seen.insert((slot, priority)) {
                     return Err(match layer {
@@ -103,6 +107,7 @@ impl Rules {
                 }
                 let candidate = RuleMatch {
                     rule_number: index + 1,
+                    modifiers,
                     layer,
                     priority,
                     action: rule.action,
@@ -127,6 +132,24 @@ impl Rules {
             }
         }
         result.validate_layers()?;
+        result.needs_modifiers = result
+            .winners
+            .iter()
+            .any(|(&(_, key, modifiers, _), winner)| {
+                let is_modifier = |key: KeyCode| matches!(key.0, 0xe0..=0xe7);
+                !modifiers.is_empty()
+                    || is_modifier(key)
+                    || match winner.action {
+                        MappingAction::Shortcut { .. } => true,
+                        MappingAction::Key(key)
+                        | MappingAction::OnRelease(key)
+                        | MappingAction::TapLayer { tap: key, .. } => is_modifier(key),
+                        MappingAction::TapHold(config) => {
+                            is_modifier(config.tap) || is_modifier(config.hold)
+                        }
+                        MappingAction::Layer { .. } => false,
+                    }
+            });
         Ok(result)
     }
 
@@ -134,7 +157,7 @@ impl Rules {
         let mut controls = HashMap::<KeyCode, HashSet<usize>>::new();
         let mut targets = HashMap::<u8, HashSet<usize>>::new();
         let mut layers = HashMap::<u8, HashSet<usize>>::new();
-        for (&(layer, key, app), winner) in &self.winners {
+        for (&(layer, key, _, app), winner) in &self.winners {
             if let Some(id) = layer {
                 layers.entry(id).or_default().insert(app);
             }
@@ -157,7 +180,7 @@ impl Rules {
                 return Err(MappingError::InvalidLayer(id));
             }
         }
-        for &(layer, key, app) in self.winners.keys() {
+        for &(layer, key, _, app) in self.winners.keys() {
             let Some(id) = layer else { continue };
             if !targets
                 .get(&id)
@@ -183,7 +206,7 @@ impl Rules {
     }
 
     pub fn maps_source(&self, key: KeyCode) -> bool {
-        self.winners.keys().any(|&(_, source, _)| source == key)
+        self.winners.keys().any(|&(_, source, _, _)| source == key)
     }
 
     pub fn requires_timed_actions(&self) -> bool {
@@ -195,13 +218,31 @@ impl Rules {
         })
     }
 
-    pub fn lookup(&self, layer: Option<u8>, key: KeyCode, app: usize) -> Option<RuleMatch> {
+    pub fn lookup(
+        &self,
+        layer: Option<u8>,
+        key: KeyCode,
+        modifiers: Modifiers,
+        app: usize,
+    ) -> Option<RuleMatch> {
+        let in_scope = |scope| {
+            self.winners
+                .get(&(layer, key, modifiers, scope))
+                .or_else(|| {
+                    if modifiers.is_empty() {
+                        None
+                    } else {
+                        self.winners.get(&(layer, key, Modifiers::default(), scope))
+                    }
+                })
+                .copied()
+        };
         if app != GLOBAL {
-            if let Some(found) = self.winners.get(&(layer, key, app)) {
-                return Some(*found);
+            if let Some(found) = in_scope(app) {
+                return Some(found);
             }
         }
-        self.winners.get(&(layer, key, GLOBAL)).copied()
+        in_scope(GLOBAL)
     }
 }
 
@@ -217,6 +258,7 @@ mod tests {
     fn rule(to: u16, priority: i32, apps: Option<&[String]>) -> ScopedRule<'_> {
         ScopedRule {
             layer: None,
+            modifiers: Modifiers::default(),
             priority,
             apps,
             rule: KeyRule {
