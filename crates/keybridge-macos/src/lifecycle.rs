@@ -159,7 +159,7 @@ impl Default for BackoffPolicy {
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LifecycleDecision {
     WaitForEvents,
@@ -169,7 +169,7 @@ pub(crate) enum LifecycleDecision {
 }
 
 /// Deterministic state machine governing tap recovery, power transitions, and safe pauses.
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) struct MacLifecycleMachine {
     capture: CaptureState,
@@ -189,7 +189,7 @@ pub(crate) struct MacLifecycleMachine {
     release_failures: u64,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl MacLifecycleMachine {
     pub(crate) fn new(policy: BackoffPolicy) -> Self {
         Self {

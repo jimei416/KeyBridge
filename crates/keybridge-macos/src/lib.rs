@@ -1,10 +1,14 @@
 //! macOS keyboard backend built around a synchronous Core Graphics event tap.
 //!
-//! The callback makes the keep/drop decision synchronously. Slow work such as
-//! configuration I/O and GUI communication is intentionally outside this crate.
+//! The callback makes the keep/drop decision synchronously with zero locks or
+//! allocations on the normal keystroke path. Power recovery, HID keyboard
+//! enumeration, permission preflight, and health transitions run on the owning
+//! run loop outside the hot path.
 
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod ffi;
 mod lifecycle;
 
 pub use lifecycle::{
@@ -80,10 +84,13 @@ pub enum MacBackendError {
 #[allow(unsafe_code)]
 mod platform {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        ffi::c_void,
+        ptr::null_mut,
         sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
             mpsc,
         },
         thread::{self, JoinHandle},
@@ -91,10 +98,22 @@ mod platform {
     };
 
     use core_foundation::{
-        base::TCFType,
+        array::CFArray,
+        base::{TCFType, kCFAllocatorDefault},
         date::CFDate,
-        runloop::{CFRunLoop, CFRunLoopTimer},
+        dictionary::CFDictionary,
+        number::CFNumber,
+        runloop::{CFRunLoop, CFRunLoopSource, CFRunLoopTimer},
         string::CFString,
+    };
+    use core_foundation_sys::{
+        base::CFTypeRef,
+        runloop::{
+            CFRunLoopAddSource, CFRunLoopRemoveSource, CFRunLoopSourceInvalidate,
+            CFRunLoopTimerInvalidate, CFRunLoopTimerSetNextFireDate, kCFRunLoopCommonModes,
+            kCFRunLoopDefaultMode,
+        },
+        set::CFSetGetCount,
     };
     use core_graphics::{
         event::{
@@ -104,13 +123,467 @@ mod platform {
         event_source::{CGEventSource, CGEventSourceStateID},
     };
 
-    use super::{MacBackendError, hid_to_mac_keycode, mac_keycode_to_hid};
+    use super::{
+        BackoffPolicy, DeviceEnumerationState, FailureReason, MacBackendError, MacBackendHealth,
+        MacDiagnostics, MacPermissionStatus, RecoveryReason, ffi, hid_to_mac_keycode,
+        lifecycle::{LifecycleDecision, MacLifecycleMachine},
+        mac_keycode_to_hid,
+    };
     use keybridge_engine::{Engine, OriginalDisposition};
     use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
 
     const DEVICE_ID: DeviceId = DeviceId(0);
     const INJECTED_EVENT_TAG: i64 = 0x4B_4252_4944_4745;
     const TIMER_IDLE_DELAY_SECONDS: f64 = 31_536_000.0;
+    const NO_EVENT_SENTINEL: u64 = u64::MAX;
+
+    /// Checks macOS input monitoring, event posting, and accessibility status without prompting.
+    pub fn probe_permissions() -> Result<MacPermissionStatus, MacBackendError> {
+        let listen_event_access = unsafe { ffi::CGPreflightListenEventAccess() };
+        let post_event_access = unsafe { ffi::CGPreflightPostEventAccess() };
+        let accessibility_trusted = unsafe { ffi::AXIsProcessTrusted() } != 0;
+        Ok(MacPermissionStatus {
+            listen_event_access,
+            post_event_access,
+            accessibility_trusted,
+        })
+    }
+
+    /// Runs a one-shot environment probe covering permissions, HID enumeration,
+    /// power notifications, and balanced event-tap creation/teardown.
+    pub fn diagnose_macos_environment() -> Result<MacDiagnostics, MacBackendError> {
+        let permissions = probe_permissions()?;
+        let run_loop = CFRunLoop::get_current();
+
+        let mut hid_monitor = HidDeviceMonitor::create(&run_loop, None, null_mut());
+        let devices = match hid_monitor.as_mut() {
+            Some(monitor) => monitor.refresh(),
+            None => DeviceEnumerationState::Unavailable { io_return: -1 },
+        };
+        drop(hid_monitor);
+
+        let power_notifier =
+            PowerNotifier::register(&run_loop, diagnostic_power_callback, null_mut());
+        let power_notifier_ok = power_notifier.is_some();
+        drop(power_notifier);
+
+        let health = Arc::new(MacHealthTracker::new(
+            BackoffPolicy::DEFAULT,
+            Instant::now(),
+        ));
+        let event_tap = ActiveTap::create(&run_loop, Arc::clone(&health), |_, _, _| {
+            CallbackResult::Keep
+        });
+        let event_tap_ok = event_tap.is_ok();
+        drop(event_tap);
+        let tap_health = health.snapshot();
+        let tap_teardown_balanced = tap_health.tap_creations == tap_health.tap_teardowns;
+
+        let note = if event_tap_ok {
+            "event tap probe succeeded in current launch context; formal signing identity and LaunchAgent permissions still require separate validation"
+                .to_owned()
+        } else if !permissions.capture_likely_permitted() {
+            "event tap unavailable because input monitoring / accessibility permissions are not granted to this launch context; verify with the final signed app or LaunchAgent identity"
+                .to_owned()
+        } else {
+            "event tap creation failed despite preflight permissions; check launch context, WindowServer session, and macOS privacy settings"
+                .to_owned()
+        };
+
+        Ok(MacDiagnostics {
+            permissions,
+            devices,
+            power_notifier_ok,
+            event_tap_ok,
+            tap_teardown_balanced,
+            note,
+        })
+    }
+
+    extern "C" fn diagnostic_power_callback(
+        _refcon: *mut c_void,
+        service: u32,
+        message_type: u32,
+        message_argument: *mut c_void,
+    ) {
+        if matches!(
+            message_type,
+            ffi::K_IO_MESSAGE_CAN_SYSTEM_SLEEP | ffi::K_IO_MESSAGE_SYSTEM_WILL_SLEEP
+        ) {
+            // SAFETY: macOS passes the power notification token as message_argument.
+            unsafe {
+                let _ = ffi::IOAllowPowerChange(service, message_argument as isize);
+            }
+        }
+    }
+
+    struct MacHealthTracker {
+        origin: Instant,
+        last_valid_event_ns: AtomicU64,
+        processed_events: AtomicU64,
+        emergency_paused: AtomicBool,
+        lifecycle: Mutex<MacLifecycleMachine>,
+    }
+
+    impl MacHealthTracker {
+        fn new(policy: BackoffPolicy, origin: Instant) -> Self {
+            Self {
+                origin,
+                last_valid_event_ns: AtomicU64::new(NO_EVENT_SENTINEL),
+                processed_events: AtomicU64::new(0),
+                emergency_paused: AtomicBool::new(false),
+                lifecycle: Mutex::new(MacLifecycleMachine::new(policy)),
+            }
+        }
+
+        fn record_valid_event(&self, timestamp_ns: u64, emergency_paused: bool) {
+            self.processed_events.fetch_add(1, Ordering::Relaxed);
+            self.last_valid_event_ns
+                .store(timestamp_ns, Ordering::Relaxed);
+            self.emergency_paused
+                .store(emergency_paused, Ordering::Release);
+        }
+
+        fn set_emergency_paused(&self, emergency_paused: bool) {
+            self.emergency_paused
+                .store(emergency_paused, Ordering::Release);
+        }
+
+        fn with_lifecycle<R>(&self, f: impl FnOnce(&mut MacLifecycleMachine) -> R) -> R {
+            let mut guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            f(&mut guard)
+        }
+
+        fn snapshot(&self) -> MacBackendHealth {
+            let uptime = self.origin.elapsed();
+            let raw_last = self.last_valid_event_ns.load(Ordering::Relaxed);
+            let last_valid_event_since_start =
+                (raw_last != NO_EVENT_SENTINEL).then(|| Duration::from_nanos(raw_last));
+            let processed_events = self.processed_events.load(Ordering::Relaxed);
+            let emergency_paused = self.emergency_paused.load(Ordering::Acquire);
+            self.with_lifecycle(|machine| {
+                machine.snapshot(
+                    uptime,
+                    last_valid_event_since_start,
+                    processed_events,
+                    emergency_paused,
+                )
+            })
+        }
+    }
+
+    struct ActiveTap<'tap> {
+        tap: CGEventTap<'tap>,
+        source: CFRunLoopSource,
+        run_loop: CFRunLoop,
+        health: Arc<MacHealthTracker>,
+    }
+
+    impl<'tap> ActiveTap<'tap> {
+        fn create(
+            run_loop: &CFRunLoop,
+            health: Arc<MacHealthTracker>,
+            callback: impl Fn(
+                core_graphics::event::CGEventTapProxy,
+                CGEventType,
+                &CGEvent,
+            ) -> CallbackResult
+            + 'tap,
+        ) -> Result<Self, ()> {
+            // SAFETY: The tap is disabled, removed from the run loop, its source
+            // is invalidated, and the CGEventTap itself is dropped before `'tap`
+            // ends. It runs only on the owning thread's run loop.
+            let tap = unsafe {
+                CGEventTap::new_unchecked(
+                    CGEventTapLocation::Session,
+                    CGEventTapPlacement::HeadInsertEventTap,
+                    CGEventTapOptions::Default,
+                    vec![CGEventType::KeyDown, CGEventType::KeyUp],
+                    callback,
+                )?
+            };
+            let source = tap.mach_port().create_runloop_source(0)?;
+            unsafe {
+                CFRunLoopAddSource(
+                    run_loop.as_concrete_TypeRef(),
+                    source.as_concrete_TypeRef(),
+                    kCFRunLoopCommonModes,
+                );
+            }
+            tap.enable();
+            let now = health.origin.elapsed();
+            health.with_lifecycle(|machine| machine.on_tap_created(now));
+            Ok(Self {
+                tap,
+                source,
+                run_loop: run_loop.clone(),
+                health,
+            })
+        }
+    }
+
+    impl Drop for ActiveTap<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                ffi::CGEventTapEnable(self.tap.mach_port().as_concrete_TypeRef(), false);
+                CFRunLoopRemoveSource(
+                    self.run_loop.as_concrete_TypeRef(),
+                    self.source.as_concrete_TypeRef(),
+                    kCFRunLoopCommonModes,
+                );
+                CFRunLoopSourceInvalidate(self.source.as_concrete_TypeRef());
+            }
+            self.health
+                .with_lifecycle(|machine| machine.on_tap_torn_down());
+        }
+    }
+
+    struct TapHoldTimer {
+        timer: Option<CFRunLoopTimer>,
+    }
+
+    impl TapHoldTimer {
+        fn new(timer: Option<CFRunLoopTimer>) -> Self {
+            Self { timer }
+        }
+
+        fn as_ptr(&self) -> usize {
+            self.timer
+                .as_ref()
+                .map_or(0usize, |timer| timer.as_concrete_TypeRef() as usize)
+        }
+
+        fn set_idle(&self) {
+            if let Some(timer) = self.timer.as_ref() {
+                let fire_date = CFDate::now().abs_time() + TIMER_IDLE_DELAY_SECONDS;
+                unsafe {
+                    CFRunLoopTimerSetNextFireDate(timer.as_concrete_TypeRef(), fire_date);
+                }
+            }
+        }
+    }
+
+    impl Drop for TapHoldTimer {
+        fn drop(&mut self) {
+            if let Some(timer) = self.timer.take() {
+                unsafe {
+                    CFRunLoopTimerInvalidate(timer.as_concrete_TypeRef());
+                }
+            }
+        }
+    }
+
+    struct PowerNotifier {
+        root_port: u32,
+        notify_port: ffi::IONotificationPortRef,
+        notifier: u32,
+        source: core_foundation_sys::runloop::CFRunLoopSourceRef,
+        run_loop: CFRunLoop,
+    }
+
+    impl PowerNotifier {
+        fn register(
+            run_loop: &CFRunLoop,
+            callback: ffi::IOServiceInterestCallback,
+            context: *mut c_void,
+        ) -> Option<Self> {
+            let mut notify_port: ffi::IONotificationPortRef = null_mut();
+            let mut notifier: u32 = ffi::IO_OBJECT_NULL;
+            let root_port = unsafe {
+                ffi::IORegisterForSystemPower(context, &mut notify_port, callback, &mut notifier)
+            };
+            if root_port == ffi::IO_OBJECT_NULL
+                || notify_port.is_null()
+                || notifier == ffi::IO_OBJECT_NULL
+            {
+                if notifier != ffi::IO_OBJECT_NULL {
+                    unsafe {
+                        let _ = ffi::IODeregisterForSystemPower(&mut notifier);
+                    }
+                }
+                if !notify_port.is_null() {
+                    unsafe {
+                        ffi::IONotificationPortDestroy(notify_port);
+                    }
+                }
+                if root_port != ffi::IO_OBJECT_NULL {
+                    unsafe {
+                        let _ = ffi::IOServiceClose(root_port);
+                    }
+                }
+                return None;
+            }
+            let source = unsafe { ffi::IONotificationPortGetRunLoopSource(notify_port) };
+            if source.is_null() {
+                unsafe {
+                    let _ = ffi::IODeregisterForSystemPower(&mut notifier);
+                    ffi::IONotificationPortDestroy(notify_port);
+                    let _ = ffi::IOServiceClose(root_port);
+                }
+                return None;
+            }
+            unsafe {
+                CFRunLoopAddSource(
+                    run_loop.as_concrete_TypeRef(),
+                    source,
+                    kCFRunLoopDefaultMode,
+                );
+            }
+            Some(Self {
+                root_port,
+                notify_port,
+                notifier,
+                source,
+                run_loop: run_loop.clone(),
+            })
+        }
+
+        fn ack_sleep(&self, notification_id: isize) {
+            unsafe {
+                let _ = ffi::IOAllowPowerChange(self.root_port, notification_id);
+            }
+        }
+    }
+
+    impl Drop for PowerNotifier {
+        fn drop(&mut self) {
+            unsafe {
+                CFRunLoopRemoveSource(
+                    self.run_loop.as_concrete_TypeRef(),
+                    self.source,
+                    kCFRunLoopDefaultMode,
+                );
+                let _ = ffi::IODeregisterForSystemPower(&mut self.notifier);
+                ffi::IONotificationPortDestroy(self.notify_port);
+                let _ = ffi::IOServiceClose(self.root_port);
+            }
+        }
+    }
+
+    struct HidDeviceMonitor {
+        manager: ffi::IOHIDManagerRef,
+        run_loop: CFRunLoop,
+        opened: bool,
+    }
+
+    impl HidDeviceMonitor {
+        fn create(
+            run_loop: &CFRunLoop,
+            callbacks: Option<(ffi::IOHIDDeviceCallback, ffi::IOHIDDeviceCallback)>,
+            context: *mut c_void,
+        ) -> Option<Self> {
+            let manager = unsafe {
+                ffi::IOHIDManagerCreate(kCFAllocatorDefault, ffi::K_IO_HID_OPTIONS_TYPE_NONE)
+            };
+            if manager.is_null() {
+                return None;
+            }
+
+            let keyboard_match = hid_usage_dictionary(
+                ffi::K_HID_PAGE_GENERIC_DESKTOP,
+                ffi::K_HID_USAGE_GD_KEYBOARD,
+            );
+            let keypad_match =
+                hid_usage_dictionary(ffi::K_HID_PAGE_GENERIC_DESKTOP, ffi::K_HID_USAGE_GD_KEYPAD);
+            let matching = CFArray::from_CFTypes(&[keyboard_match, keypad_match]);
+            unsafe {
+                ffi::IOHIDManagerSetDeviceMatchingMultiple(manager, matching.as_concrete_TypeRef());
+                if let Some((on_match, on_remove)) = callbacks {
+                    ffi::IOHIDManagerRegisterDeviceMatchingCallback(
+                        manager,
+                        Some(on_match),
+                        context,
+                    );
+                    ffi::IOHIDManagerRegisterDeviceRemovalCallback(
+                        manager,
+                        Some(on_remove),
+                        context,
+                    );
+                }
+                ffi::IOHIDManagerScheduleWithRunLoop(
+                    manager,
+                    run_loop.as_concrete_TypeRef(),
+                    kCFRunLoopDefaultMode,
+                );
+            }
+            let open_status =
+                unsafe { ffi::IOHIDManagerOpen(manager, ffi::K_IO_HID_OPTIONS_TYPE_NONE) };
+            Some(Self {
+                manager,
+                run_loop: run_loop.clone(),
+                opened: open_status == ffi::K_IO_RETURN_SUCCESS,
+            })
+        }
+
+        fn refresh(&mut self) -> DeviceEnumerationState {
+            if !self.opened {
+                let status =
+                    unsafe { ffi::IOHIDManagerOpen(self.manager, ffi::K_IO_HID_OPTIONS_TYPE_NONE) };
+                if status != ffi::K_IO_RETURN_SUCCESS {
+                    return DeviceEnumerationState::Unavailable { io_return: status };
+                }
+                self.opened = true;
+            }
+            let devices_ref = unsafe { ffi::IOHIDManagerCopyDevices(self.manager) };
+            if devices_ref.is_null() {
+                return DeviceEnumerationState::Enumerated { keyboard_count: 0 };
+            }
+            let count = unsafe { CFSetGetCount(devices_ref) };
+            unsafe {
+                ffi::cf_release(devices_ref as CFTypeRef);
+            }
+            let keyboard_count = usize::try_from(count).unwrap_or(0);
+            DeviceEnumerationState::Enumerated { keyboard_count }
+        }
+    }
+
+    impl Drop for HidDeviceMonitor {
+        fn drop(&mut self) {
+            unsafe {
+                ffi::IOHIDManagerRegisterDeviceMatchingCallback(self.manager, None, null_mut());
+                ffi::IOHIDManagerRegisterDeviceRemovalCallback(self.manager, None, null_mut());
+                ffi::IOHIDManagerUnscheduleFromRunLoop(
+                    self.manager,
+                    self.run_loop.as_concrete_TypeRef(),
+                    kCFRunLoopDefaultMode,
+                );
+                if self.opened {
+                    let _ = ffi::IOHIDManagerClose(self.manager, ffi::K_IO_HID_OPTIONS_TYPE_NONE);
+                }
+                ffi::cf_release(self.manager as CFTypeRef);
+            }
+        }
+    }
+
+    fn hid_usage_dictionary(page: i32, usage: i32) -> CFDictionary<CFString, CFNumber> {
+        let page_key = CFString::from_static_string("DeviceUsagePage");
+        let usage_key = CFString::from_static_string("DeviceUsage");
+        CFDictionary::from_CFType_pairs(&[
+            (page_key, CFNumber::from(page)),
+            (usage_key, CFNumber::from(usage)),
+        ])
+    }
+
+    enum PendingEvent {
+        TapDisabled {
+            reason: RecoveryReason,
+            release_ok: bool,
+        },
+        WillSleep {
+            notification_id: isize,
+            release_ok: bool,
+        },
+        Wake {
+            is_full_wake: bool,
+        },
+        DeviceRemovalReleaseFailed,
+        Fatal {
+            reason: FailureReason,
+        },
+    }
 
     pub struct MacKeyboardBackend {
         engine: Engine,
@@ -125,19 +598,25 @@ mod platform {
             }
         }
 
-        /// Creates the tap on its owning thread and returns a stop handle.
+        /// Creates the event tap, power notifier, and HID monitor on their owning thread.
         ///
-        /// Core Graphics objects remain on the thread that created them. The
-        /// returned handle only calls the thread-safe CFRunLoop stop operation
-        /// and joins the owner thread. A disabled tap stops its current loop,
-        /// is dropped, and is recreated once by the owner thread.
+        /// Core Graphics and IOKit objects remain on the thread that created them.
+        /// The returned handle exposes lock-free/snapshot health reporting and calls
+        /// only thread-safe `CFRunLoopStop`/`CFRunLoopWakeUp` during shutdown.
         pub fn spawn(self) -> Result<MacKeyboardThread, MacBackendError> {
             let stop_requested = Arc::new(AtomicBool::new(false));
             let stop_for_thread = Arc::clone(&stop_requested);
+            let health = Arc::new(MacHealthTracker::new(
+                BackoffPolicy::DEFAULT,
+                Instant::now(),
+            ));
+            let health_for_thread = Arc::clone(&health);
             let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
             let thread = thread::Builder::new()
                 .name("keybridge-macos-keyboard-tap".to_owned())
-                .spawn(move || run_tap_thread(self, stop_for_thread, ready_sender))
+                .spawn(move || {
+                    run_tap_thread(self, stop_for_thread, health_for_thread, ready_sender)
+                })
                 .map_err(|_| MacBackendError::ThreadFailed)?;
             let run_loop = ready_receiver
                 .recv()
@@ -145,6 +624,7 @@ mod platform {
             Ok(MacKeyboardThread {
                 run_loop,
                 stop_requested,
+                health,
                 thread: Some(thread),
             })
         }
@@ -153,12 +633,17 @@ mod platform {
     pub struct MacKeyboardThread {
         run_loop: CFRunLoop,
         stop_requested: Arc<AtomicBool>,
+        health: Arc<MacHealthTracker>,
         thread: Option<JoinHandle<Result<(), MacBackendError>>>,
     }
 
     impl MacKeyboardThread {
         pub fn is_finished(&self) -> bool {
             self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        }
+
+        pub fn health(&self) -> MacBackendHealth {
+            self.health.snapshot()
         }
 
         pub fn stop(mut self) -> Result<(), MacBackendError> {
@@ -198,273 +683,569 @@ mod platform {
         }
     }
 
+    struct RuntimeContext {
+        engine: RefCell<Engine>,
+        output_tracker: RefCell<super::OutputTracker>,
+        source: CGEventSource,
+        origin: Instant,
+        run_loop: CFRunLoop,
+        health: Arc<MacHealthTracker>,
+        pending_events: RefCell<VecDeque<PendingEvent>>,
+        pending_sleep_ack: Cell<Option<isize>>,
+        devices_dirty: Cell<bool>,
+        timer_ptr: Cell<usize>,
+    }
+
+    impl RuntimeContext {
+        fn push_event(&self, event: PendingEvent) {
+            self.pending_events.borrow_mut().push_back(event);
+            self.run_loop.stop();
+        }
+
+        fn pop_event(&self) -> Option<PendingEvent> {
+            self.pending_events.borrow_mut().pop_front()
+        }
+
+        fn has_pending_events(&self) -> bool {
+            !self.pending_events.borrow().is_empty()
+        }
+
+        fn now_ns(&self) -> u64 {
+            self.origin
+                .elapsed()
+                .as_nanos()
+                .try_into()
+                .unwrap_or(u64::MAX)
+        }
+    }
+
     fn run_tap_thread(
         backend: MacKeyboardBackend,
         stop_requested: Arc<AtomicBool>,
+        health: Arc<MacHealthTracker>,
         ready_sender: mpsc::SyncSender<Result<CFRunLoop, MacBackendError>>,
     ) -> Result<(), MacBackendError> {
         let source = CGEventSource::new(CGEventSourceStateID::Private)
             .map_err(|_| MacBackendError::TapUnavailable)?;
         let default_mode = CFString::from_static_string("kCFRunLoopDefaultMode");
         let run_loop = CFRunLoop::get_current();
-        let context = Box::new(TimerContext {
+        let initial_permissions = probe_permissions().unwrap_or_default();
+        health.with_lifecycle(|machine| machine.set_permissions(initial_permissions));
+
+        let context = Box::new(RuntimeContext {
             engine: RefCell::new(backend.engine),
             output_tracker: RefCell::new(super::OutputTracker::default()),
             source,
-            origin: Instant::now(),
+            origin: health.origin,
             run_loop: run_loop.clone(),
-            fatal: Arc::new(AtomicBool::new(false)),
+            health: Arc::clone(&health),
+            pending_events: RefCell::new(VecDeque::new()),
+            pending_sleep_ack: Cell::new(None),
+            devices_dirty: Cell::new(false),
+            timer_ptr: Cell::new(0),
         });
-        let context_ptr = (&*context) as *const TimerContext as *mut TimerContext;
-        let timer = if context.engine.borrow().requires_timed_actions() {
+        let context_ptr = (&*context) as *const RuntimeContext as *mut c_void;
+
+        let raw_timer = if context.engine.borrow().requires_timed_actions() {
+            let mut timer_context = core_foundation_sys::runloop::CFRunLoopTimerContext {
+                version: 0,
+                info: context_ptr,
+                retain: None,
+                release: None,
+                copyDescription: None,
+            };
             let timer = CFRunLoopTimer::new(
                 CFDate::now().abs_time() + TIMER_IDLE_DELAY_SECONDS,
                 TIMER_IDLE_DELAY_SECONDS,
                 0,
                 0,
                 tap_hold_timer_callback,
-                context_ptr.cast(),
+                &mut timer_context,
             );
             run_loop.add_timer(&timer, default_mode.as_concrete_TypeRef());
             Some(timer)
         } else {
             None
         };
-        let mut ready_sender = Some(ready_sender);
+        let timer = TapHoldTimer::new(raw_timer);
+        context.timer_ptr.set(timer.as_ptr());
 
-        loop {
-            let disabled = Arc::new(AtomicBool::new(false));
-            let disabled_for_callback = Arc::clone(&disabled);
-            let stop_run_loop = run_loop.clone();
-            let source_for_callback = &context.source;
-            let engine_ref = &context.engine;
-            let origin_ref = context.origin;
-            let device = backend.device;
-            let fatal_for_callback = Arc::clone(&context.fatal);
-            let context_ref = &*context;
-            let timer_ptr = timer
-                .as_ref()
-                .map_or(0usize, |timer| timer.as_concrete_TypeRef() as usize);
+        let power_notifier =
+            PowerNotifier::register(&run_loop, power_interest_callback, context_ptr);
+        let mut hid_monitor = HidDeviceMonitor::create(
+            &run_loop,
+            Some((hid_device_matching_callback, hid_device_removal_callback)),
+            context_ptr,
+        );
+        let initial_devices = match hid_monitor.as_mut() {
+            Some(monitor) => monitor.refresh(),
+            None => DeviceEnumerationState::Unavailable { io_return: -1 },
+        };
+        health.with_lifecycle(|machine| machine.set_devices(initial_devices));
 
-            let result = CGEventTap::with_enabled(
-                CGEventTapLocation::Session,
-                CGEventTapPlacement::HeadInsertEventTap,
-                CGEventTapOptions::Default,
-                vec![CGEventType::KeyDown, CGEventType::KeyUp],
-                move |proxy, event_type, event| {
-                    if matches!(
-                        event_type,
-                        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
-                    ) {
-                        release_engine_outputs(
-                            engine_ref,
-                            &context_ref.output_tracker,
-                            source_for_callback,
-                            proxy,
+        // Declared strictly after `context` so `active_tap` drops before `context`.
+        let mut active_tap = match create_keyboard_tap(&run_loop, &context, backend.device) {
+            Ok(tap) => Some(tap),
+            Err(()) => {
+                let perms = probe_permissions().unwrap_or_default();
+                health.with_lifecycle(|machine| {
+                    machine.set_permissions(perms);
+                    machine.on_stop();
+                });
+                let err = if !perms.capture_likely_permitted() {
+                    MacBackendError::PermissionDenied(perms)
+                } else {
+                    MacBackendError::TapUnavailable
+                };
+                let _ = ready_sender.send(Err(err));
+                return Err(err);
+            }
+        };
+
+        if ready_sender.send(Ok(run_loop.clone())).is_err() {
+            let _ = release_engine_outputs(
+                &context.engine,
+                &context.output_tracker,
+                &context.source,
+                null_mut(),
+                true,
+            );
+            drop(active_tap);
+            health.with_lifecycle(|machine| machine.on_stop());
+            return Ok(());
+        }
+
+        let mut pending_recovery: Option<(RecoveryReason, Duration)> = None;
+        let mut exit_result = Ok(());
+
+        while !stop_requested.load(Ordering::Acquire) {
+            if context.devices_dirty.replace(false) {
+                let refreshed = match hid_monitor.as_mut() {
+                    Some(monitor) => monitor.refresh(),
+                    None => DeviceEnumerationState::Unavailable { io_return: -1 },
+                };
+                health.with_lifecycle(|machine| machine.set_devices(refreshed));
+            }
+
+            if let Some(event) = context.pop_event() {
+                match event {
+                    PendingEvent::TapDisabled { reason, release_ok } => {
+                        drop(active_tap.take());
+                        timer.set_idle();
+                        let verified_release = if release_ok {
+                            true
+                        } else {
+                            release_engine_outputs(
+                                &context.engine,
+                                &context.output_tracker,
+                                &context.source,
+                                null_mut(),
+                                true,
+                            )
+                        };
+                        let perms = probe_permissions().unwrap_or_default();
+                        let now = context.origin.elapsed();
+                        let decision = health.with_lifecycle(|machine| {
+                            machine.on_tap_disabled(reason, now, verified_release, perms)
+                        });
+                        match decision {
+                            LifecycleDecision::RecreateAfter(delay) => {
+                                pending_recovery = Some((reason, delay));
+                            }
+                            LifecycleDecision::EnterPassthroughPark => {
+                                pending_recovery = None;
+                            }
+                            LifecycleDecision::Exit(result) => {
+                                exit_result = result;
+                                break;
+                            }
+                            LifecycleDecision::WaitForEvents => {}
+                        }
+                    }
+                    PendingEvent::WillSleep {
+                        notification_id,
+                        release_ok,
+                    } => {
+                        pending_recovery = None;
+                        drop(active_tap.take());
+                        timer.set_idle();
+                        let verified_release = if release_ok {
+                            true
+                        } else {
+                            release_engine_outputs(
+                                &context.engine,
+                                &context.output_tracker,
+                                &context.source,
+                                null_mut(),
+                                true,
+                            )
+                        };
+                        health.with_lifecycle(|machine| {
+                            machine.on_system_will_sleep(verified_release)
+                        });
+                        if let Some(notifier) = power_notifier.as_ref() {
+                            notifier.ack_sleep(notification_id);
+                        }
+                        if context.pending_sleep_ack.get() == Some(notification_id) {
+                            context.pending_sleep_ack.set(None);
+                        }
+                    }
+                    PendingEvent::Wake { is_full_wake } => {
+                        let refreshed = match hid_monitor.as_mut() {
+                            Some(monitor) => monitor.refresh(),
+                            None => DeviceEnumerationState::Unavailable { io_return: -1 },
+                        };
+                        let perms = probe_permissions().unwrap_or_default();
+                        let decision = health.with_lifecycle(|machine| {
+                            machine.set_devices(refreshed);
+                            machine.on_system_wake(is_full_wake, perms)
+                        });
+                        match decision {
+                            LifecycleDecision::RecreateAfter(delay) => {
+                                pending_recovery = Some((RecoveryReason::SystemWake, delay));
+                            }
+                            LifecycleDecision::EnterPassthroughPark => {
+                                pending_recovery = None;
+                                drop(active_tap.take());
+                                timer.set_idle();
+                            }
+                            LifecycleDecision::Exit(result) => {
+                                exit_result = result;
+                                break;
+                            }
+                            LifecycleDecision::WaitForEvents => {}
+                        }
+                    }
+                    PendingEvent::DeviceRemovalReleaseFailed => {
+                        pending_recovery = None;
+                        drop(active_tap.take());
+                        timer.set_idle();
+                    }
+                    PendingEvent::Fatal { reason } => {
+                        pending_recovery = None;
+                        drop(active_tap.take());
+                        timer.set_idle();
+                        let verified_release = release_engine_outputs(
+                            &context.engine,
+                            &context.output_tracker,
+                            &context.source,
+                            null_mut(),
                             true,
                         );
-                        disabled_for_callback.store(true, Ordering::Release);
-                        stop_run_loop.stop();
-                        return CallbackResult::Keep;
-                    }
-
-                    if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA)
-                        == INJECTED_EVENT_TAG
-                    {
-                        return CallbackResult::Keep;
-                    }
-
-                    let Some(keycode) = u16::try_from(
-                        event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
-                    )
-                    .ok()
-                    .and_then(mac_keycode_to_hid) else {
-                        return CallbackResult::Keep;
-                    };
-
-                    let state = match event_type {
-                        CGEventType::KeyDown => PressState::Down,
-                        CGEventType::KeyUp => PressState::Up,
-                        _ => return CallbackResult::Keep,
-                    };
-                    let input = InputEvent {
-                        device,
-                        input: InputCode::Key(keycode),
-                        state,
-                        timestamp_ns: origin_ref
-                            .elapsed()
-                            .as_nanos()
-                            .try_into()
-                            .unwrap_or(u64::MAX),
-                    };
-                    let Ok(mut engine_state) = engine_ref.try_borrow_mut() else {
-                        return CallbackResult::Keep;
-                    };
-                    let result = match engine_state.process(input) {
-                        Ok(result) => result,
-                        Err(_) => {
-                            let releases = engine_state.release_all().outputs;
-                            if let Ok(mut tracker) = context_ref.output_tracker.try_borrow_mut() {
-                                let _ = tracker.emit(releases, |output| {
-                                    post_key_event(
-                                        source_for_callback,
-                                        proxy,
-                                        output.key,
-                                        output.state,
-                                        true,
-                                    )
-                                });
-                                let _ = tracker.release_all(|output| {
-                                    post_key_event(
-                                        source_for_callback,
-                                        proxy,
-                                        output.key,
-                                        output.state,
-                                        true,
-                                    )
-                                });
-                            }
-                            fatal_for_callback.store(true, Ordering::Release);
-                            stop_run_loop.stop();
-                            return CallbackResult::Keep;
+                        let decision = health
+                            .with_lifecycle(|machine| machine.on_fatal(reason, verified_release));
+                        if let LifecycleDecision::Exit(result) = decision {
+                            exit_result = result;
+                            break;
                         }
-                    };
+                    }
+                }
+                continue;
+            }
 
-                    let disposition = result.original;
-                    let Ok(mut output_tracker) = context_ref.output_tracker.try_borrow_mut() else {
-                        let _ = engine_state.release_all();
-                        fatal_for_callback.store(true, Ordering::Release);
-                        stop_run_loop.stop();
-                        return callback_result(disposition);
-                    };
-                    let output_ok = emit_engine_outputs(
-                        &mut engine_state,
-                        &mut output_tracker,
-                        result.outputs,
-                        |output| {
-                            post_key_event(
-                                source_for_callback,
-                                proxy,
-                                output.key,
-                                output.state,
-                                false,
-                            )
-                        },
-                    );
-                    drop(output_tracker);
-                    if !output_ok {
-                        fatal_for_callback.store(true, Ordering::Release);
-                        stop_run_loop.stop();
-                        return callback_result(disposition);
+            if let Some((reason, delay)) = pending_recovery.take() {
+                if !run_loop_wait_for(delay, &stop_requested, &context) {
+                    continue;
+                }
+                match create_keyboard_tap(&run_loop, &context, backend.device) {
+                    Ok(tap) => {
+                        active_tap = Some(tap);
+                        update_tap_timer(timer.as_ptr(), &context);
                     }
-                    drop(engine_state);
-                    update_tap_timer(timer_ptr, context_ref);
+                    Err(()) => {
+                        let perms = probe_permissions().unwrap_or_default();
+                        let decision = health
+                            .with_lifecycle(|machine| machine.on_tap_create_failed(reason, perms));
+                        match decision {
+                            LifecycleDecision::RecreateAfter(next_delay) => {
+                                pending_recovery = Some((reason, next_delay));
+                            }
+                            LifecycleDecision::EnterPassthroughPark => {
+                                pending_recovery = None;
+                            }
+                            LifecycleDecision::Exit(result) => {
+                                exit_result = result;
+                                break;
+                            }
+                            LifecycleDecision::WaitForEvents => {}
+                        }
+                    }
+                }
+                continue;
+            }
 
-                    callback_result(disposition)
-                },
-                || {
-                    if let Some(ready_sender) = ready_sender.take() {
-                        let _ = ready_sender.send(Ok(run_loop.clone()));
-                    }
-                    while !disabled.load(Ordering::Acquire)
-                        && !context.fatal.load(Ordering::Acquire)
-                        && !stop_requested.load(Ordering::Acquire)
-                    {
-                        CFRunLoop::run_current();
-                    }
-                    release_engine_outputs(
+            CFRunLoop::run_current();
+        }
+
+        let _ = release_engine_outputs(
+            &context.engine,
+            &context.output_tracker,
+            &context.source,
+            null_mut(),
+            true,
+        );
+        drop(active_tap);
+        if let (Some(token), Some(notifier)) =
+            (context.pending_sleep_ack.take(), power_notifier.as_ref())
+        {
+            notifier.ack_sleep(token);
+        }
+        health.with_lifecycle(|machine| machine.on_stop());
+        drop(hid_monitor);
+        drop(power_notifier);
+        drop(timer);
+        exit_result
+    }
+
+    fn run_loop_wait_for(
+        delay: Duration,
+        stop_requested: &AtomicBool,
+        context: &RuntimeContext,
+    ) -> bool {
+        let deadline = Instant::now() + delay;
+        while !stop_requested.load(Ordering::Acquire) {
+            if context.has_pending_events() {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return true;
+            };
+            if remaining.is_zero() {
+                return true;
+            }
+            unsafe {
+                CFRunLoop::run_in_mode(kCFRunLoopDefaultMode, remaining, true);
+            }
+        }
+        false
+    }
+
+    fn create_keyboard_tap<'a>(
+        run_loop: &CFRunLoop,
+        context: &'a RuntimeContext,
+        device: DeviceId,
+    ) -> Result<ActiveTap<'a>, ()> {
+        ActiveTap::create(
+            run_loop,
+            Arc::clone(&context.health),
+            move |proxy, event_type, event| {
+                if matches!(
+                    event_type,
+                    CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+                ) {
+                    let reason = if matches!(event_type, CGEventType::TapDisabledByTimeout) {
+                        RecoveryReason::TapDisabledByTimeout
+                    } else {
+                        RecoveryReason::TapDisabledByUserInput
+                    };
+                    let release_ok = release_engine_outputs(
                         &context.engine,
                         &context.output_tracker,
                         &context.source,
-                        std::ptr::null(),
+                        proxy,
                         true,
                     );
-                },
-            );
-
-            if result.is_err() {
-                if let Some(ready_sender) = ready_sender.take() {
-                    let _ = ready_sender.send(Err(MacBackendError::TapUnavailable));
+                    context.push_event(PendingEvent::TapDisabled { reason, release_ok });
+                    return CallbackResult::Keep;
                 }
-                if let Some(timer) = timer.as_ref() {
-                    unsafe {
-                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
-                            timer.as_concrete_TypeRef(),
-                        );
+
+                if event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA)
+                    == INJECTED_EVENT_TAG
+                {
+                    return CallbackResult::Keep;
+                }
+
+                let Some(keycode) = u16::try_from(
+                    event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
+                )
+                .ok()
+                .and_then(mac_keycode_to_hid) else {
+                    return CallbackResult::Keep;
+                };
+
+                let state = match event_type {
+                    CGEventType::KeyDown => PressState::Down,
+                    CGEventType::KeyUp => PressState::Up,
+                    _ => return CallbackResult::Keep,
+                };
+                let timestamp_ns = context.now_ns();
+                let input = InputEvent {
+                    device,
+                    input: InputCode::Key(keycode),
+                    state,
+                    timestamp_ns,
+                };
+                let Ok(mut engine_state) = context.engine.try_borrow_mut() else {
+                    context.push_event(PendingEvent::Fatal {
+                        reason: FailureReason::EngineError,
+                    });
+                    return CallbackResult::Keep;
+                };
+                let result = match engine_state.process(input) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let releases = engine_state.release_all().outputs;
+                        if let Ok(mut tracker) = context.output_tracker.try_borrow_mut() {
+                            let _ = tracker.emit(releases, |output| {
+                                post_key_event(
+                                    &context.source,
+                                    proxy,
+                                    output.key,
+                                    output.state,
+                                    true,
+                                )
+                            });
+                            let _ = tracker.release_all(|output| {
+                                post_key_event(
+                                    &context.source,
+                                    proxy,
+                                    output.key,
+                                    output.state,
+                                    true,
+                                )
+                            });
+                        }
+                        context.push_event(PendingEvent::Fatal {
+                            reason: FailureReason::EngineError,
+                        });
+                        return CallbackResult::Keep;
                     }
-                }
-                return Err(MacBackendError::TapUnavailable);
-            }
+                };
 
-            if let Some(timer) = timer.as_ref() {
-                update_tap_timer(timer.as_concrete_TypeRef() as usize, &context);
-            }
-            if stop_requested.load(Ordering::Acquire) {
-                release_engine_outputs(
+                let disposition = result.original;
+                let emergency_paused = engine_state.is_paused();
+                let Ok(mut output_tracker) = context.output_tracker.try_borrow_mut() else {
+                    let _ = engine_state.release_all();
+                    context.push_event(PendingEvent::Fatal {
+                        reason: FailureReason::OutputInjectionFailed,
+                    });
+                    return callback_result(disposition);
+                };
+                let output_ok = emit_engine_outputs(
+                    &mut engine_state,
+                    &mut output_tracker,
+                    result.outputs,
+                    |output| {
+                        post_key_event(&context.source, proxy, output.key, output.state, false)
+                    },
+                );
+                drop(output_tracker);
+                if !output_ok {
+                    context.push_event(PendingEvent::Fatal {
+                        reason: FailureReason::OutputInjectionFailed,
+                    });
+                    return callback_result(disposition);
+                }
+                drop(engine_state);
+
+                context
+                    .health
+                    .record_valid_event(timestamp_ns, emergency_paused);
+                update_tap_timer(context.timer_ptr.get(), context);
+
+                callback_result(disposition)
+            },
+        )
+    }
+
+    extern "C" fn power_interest_callback(
+        refcon: *mut c_void,
+        service: u32,
+        message_type: u32,
+        message_argument: *mut c_void,
+    ) {
+        if refcon.is_null() {
+            return;
+        }
+        // SAFETY: `refcon` points to the live Box<RuntimeContext> for the entire
+        // lifetime of the registered PowerNotifier on this run-loop thread.
+        let context = unsafe { &*(refcon as *const RuntimeContext) };
+        match message_type {
+            ffi::K_IO_MESSAGE_CAN_SYSTEM_SLEEP => unsafe {
+                let _ = ffi::IOAllowPowerChange(service, message_argument as isize);
+            },
+            ffi::K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+                let notification_id = message_argument as isize;
+                context.pending_sleep_ack.set(Some(notification_id));
+                let release_ok = release_engine_outputs(
                     &context.engine,
                     &context.output_tracker,
                     &context.source,
-                    std::ptr::null(),
+                    null_mut(),
                     true,
                 );
-                if let Some(timer) = timer.as_ref() {
-                    unsafe {
-                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
-                            timer.as_concrete_TypeRef(),
-                        );
-                    }
-                }
-                return Ok(());
+                context.health.set_emergency_paused(false);
+                context.push_event(PendingEvent::WillSleep {
+                    notification_id,
+                    release_ok,
+                });
             }
-            if context.fatal.load(Ordering::Acquire) {
-                release_engine_outputs(
-                    &context.engine,
-                    &context.output_tracker,
-                    &context.source,
-                    std::ptr::null(),
-                    true,
-                );
-                if let Some(timer) = timer.as_ref() {
-                    unsafe {
-                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
-                            timer.as_concrete_TypeRef(),
-                        );
-                    }
-                }
-                return Err(MacBackendError::BackendFailed);
+            ffi::K_IO_MESSAGE_SYSTEM_WILL_POWER_ON => {
+                context
+                    .health
+                    .with_lifecycle(|machine| machine.on_system_will_power_on());
             }
-            if !disabled.load(Ordering::Acquire) {
-                if let Some(timer) = timer.as_ref() {
-                    unsafe {
-                        core_foundation_sys::runloop::CFRunLoopTimerInvalidate(
-                            timer.as_concrete_TypeRef(),
-                        );
-                    }
-                }
-                return Ok(());
+            ffi::K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
+                context.push_event(PendingEvent::Wake { is_full_wake: true });
             }
+            ffi::K_IO_MESSAGE_SYSTEM_WILL_NOT_SLEEP => {
+                context.push_event(PendingEvent::Wake {
+                    is_full_wake: false,
+                });
+            }
+            _ => {}
         }
     }
 
-    struct TimerContext {
-        engine: RefCell<Engine>,
-        output_tracker: RefCell<super::OutputTracker>,
-        source: CGEventSource,
-        origin: Instant,
-        run_loop: CFRunLoop,
-        fatal: Arc<AtomicBool>,
+    extern "C" fn hid_device_matching_callback(
+        context_ptr: *mut c_void,
+        _result: i32,
+        _sender: *mut c_void,
+        _device: ffi::IOHIDDeviceRef,
+    ) {
+        if context_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `context_ptr` points to the live Box<RuntimeContext> while callbacks are registered.
+        let context = unsafe { &*(context_ptr as *const RuntimeContext) };
+        context.devices_dirty.set(true);
+        context.run_loop.stop();
     }
 
-    fn update_tap_timer(timer_ptr: usize, context: &TimerContext) {
+    extern "C" fn hid_device_removal_callback(
+        context_ptr: *mut c_void,
+        _result: i32,
+        _sender: *mut c_void,
+        _device: ffi::IOHIDDeviceRef,
+    ) {
+        if context_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `context_ptr` points to the live Box<RuntimeContext> while callbacks are registered.
+        let context = unsafe { &*(context_ptr as *const RuntimeContext) };
+        let release_ok = release_engine_outputs(
+            &context.engine,
+            &context.output_tracker,
+            &context.source,
+            null_mut(),
+            true,
+        );
+        let decision = context
+            .health
+            .with_lifecycle(|machine| machine.on_device_removed(release_ok));
+        context.devices_dirty.set(true);
+        if matches!(decision, LifecycleDecision::EnterPassthroughPark) {
+            context.push_event(PendingEvent::DeviceRemovalReleaseFailed);
+        } else {
+            context.run_loop.stop();
+        }
+    }
+
+    fn update_tap_timer(timer_ptr: usize, context: &RuntimeContext) {
         if timer_ptr == 0 {
             return;
         }
-        let now_ns = context
-            .origin
-            .elapsed()
-            .as_nanos()
-            .try_into()
-            .unwrap_or(u64::MAX);
+        let now_ns = context.now_ns();
         let delta_seconds = context
             .engine
             .borrow()
@@ -472,11 +1253,10 @@ mod platform {
             .map(|deadline| deadline.saturating_sub(now_ns) as f64 / 1_000_000_000.0)
             .unwrap_or(TIMER_IDLE_DELAY_SECONDS);
         let fire_date = CFDate::now().abs_time() + delta_seconds;
-        // SAFETY: timer_ptr points to the live CFRunLoopTimer owned by this
-        // run_tap_thread stack. It is only updated on that timer's run-loop
-        // thread, and the timer is invalidated before TimerContext is dropped.
+        // SAFETY: `timer_ptr` references the live TapHoldTimer owned by run_tap_thread.
+        // It is only updated on that timer's run-loop thread and invalidated on Drop.
         unsafe {
-            core_foundation_sys::runloop::CFRunLoopTimerSetNextFireDate(
+            CFRunLoopTimerSetNextFireDate(
                 timer_ptr as core_foundation_sys::runloop::CFRunLoopTimerRef,
                 fire_date,
             );
@@ -485,61 +1265,54 @@ mod platform {
 
     extern "C" fn tap_hold_timer_callback(
         timer: core_foundation_sys::runloop::CFRunLoopTimerRef,
-        info: *mut std::ffi::c_void,
+        info: *mut c_void,
     ) {
         if info.is_null() {
             return;
         }
-        // SAFETY: the Box<TimerContext> lives until the timer is invalidated
-        // and dropped on the owning run-loop thread.
-        let context = unsafe { &*(info as *const TimerContext) };
-        let now_ns = context
-            .origin
-            .elapsed()
-            .as_nanos()
-            .try_into()
-            .unwrap_or(u64::MAX);
+        // SAFETY: the Box<RuntimeContext> lives until the timer is invalidated and dropped.
+        let context = unsafe { &*(info as *const RuntimeContext) };
+        let now_ns = context.now_ns();
         let Ok(mut engine) = context.engine.try_borrow_mut() else {
-            context.fatal.store(true, Ordering::Release);
-            context.run_loop.stop();
+            context.push_event(PendingEvent::Fatal {
+                reason: FailureReason::EngineError,
+            });
             return;
         };
         let result = match engine.tick(now_ns) {
             Ok(result) => result,
             Err(_) => {
                 let _ = engine.release_all();
-                release_engine_outputs(
+                drop(engine);
+                let _ = release_engine_outputs(
                     &context.engine,
                     &context.output_tracker,
                     &context.source,
-                    std::ptr::null(),
+                    null_mut(),
                     true,
                 );
-                context.fatal.store(true, Ordering::Release);
-                context.run_loop.stop();
+                context.push_event(PendingEvent::Fatal {
+                    reason: FailureReason::EngineError,
+                });
                 return;
             }
         };
         let Ok(mut output_tracker) = context.output_tracker.try_borrow_mut() else {
             let _ = engine.release_all();
-            context.fatal.store(true, Ordering::Release);
-            context.run_loop.stop();
+            context.push_event(PendingEvent::Fatal {
+                reason: FailureReason::OutputInjectionFailed,
+            });
             return;
         };
         let output_ok =
             emit_engine_outputs(&mut engine, &mut output_tracker, result.outputs, |output| {
-                post_key_event(
-                    &context.source,
-                    std::ptr::null(),
-                    output.key,
-                    output.state,
-                    true,
-                )
+                post_key_event(&context.source, null_mut(), output.key, output.state, true)
             });
         drop(output_tracker);
         if !output_ok {
-            context.fatal.store(true, Ordering::Release);
-            context.run_loop.stop();
+            context.push_event(PendingEvent::Fatal {
+                reason: FailureReason::OutputInjectionFailed,
+            });
             return;
         }
         drop(engine);
@@ -547,10 +1320,7 @@ mod platform {
     }
 
     fn wake_and_stop(run_loop: &CFRunLoop) {
-        // Core Foundation documents CFRunLoopStop as callable from another
-        // thread. WakeUp closes the race where stop arrives while the loop is
-        // waiting in run_in_mode. The reference remains valid because the
-        // thread handle is joined before the CFRunLoop is dropped.
+        // Core Foundation documents CFRunLoopStop and CFRunLoopWakeUp as thread-safe.
         unsafe {
             core_foundation_sys::runloop::CFRunLoopStop(run_loop.as_concrete_TypeRef());
             core_foundation_sys::runloop::CFRunLoopWakeUp(run_loop.as_concrete_TypeRef());
@@ -563,20 +1333,21 @@ mod platform {
         source: &CGEventSource,
         proxy: core_graphics::event::CGEventTapProxy,
         use_session_post: bool,
-    ) {
+    ) -> bool {
         let Ok(mut tracker) = output_tracker.try_borrow_mut() else {
-            return;
+            return false;
         };
         let releases = match engine.try_borrow_mut() {
             Ok(mut engine) => engine.release_all().outputs,
-            Err(_) => Vec::new(),
+            Err(_) => return false,
         };
-        let _ = tracker.emit(releases, |output| {
+        let emitted = tracker.emit(releases, |output| {
             post_key_event(source, proxy, output.key, output.state, use_session_post)
         });
-        let _ = tracker.release_all(|output| {
+        let released = tracker.release_all(|output| {
             post_key_event(source, proxy, output.key, output.state, use_session_post)
         });
+        emitted && released
     }
 
     fn emit_engine_outputs(
@@ -624,10 +1395,65 @@ mod platform {
         }
         true
     }
+
+    #[cfg(test)]
+    mod macos_tests {
+        use super::*;
+
+        #[test]
+        fn probe_permissions_succeeds_without_prompting() {
+            let status = probe_permissions().expect("permission probe should succeed on macOS");
+            let _ = status.capture_likely_permitted();
+        }
+
+        #[test]
+        fn power_notifier_registers_and_deregisters_cleanly() {
+            let run_loop = CFRunLoop::get_current();
+            let notifier =
+                PowerNotifier::register(&run_loop, diagnostic_power_callback, null_mut());
+            assert!(
+                notifier.is_some(),
+                "IORegisterForSystemPower should succeed in a user session"
+            );
+            drop(notifier);
+        }
+
+        #[test]
+        fn hid_device_monitor_initializes_and_closes_cleanly() {
+            let run_loop = CFRunLoop::get_current();
+            let mut monitor = HidDeviceMonitor::create(&run_loop, None, null_mut());
+            assert!(
+                monitor.is_some(),
+                "IOHIDManagerCreate should succeed on macOS"
+            );
+            let _ = monitor.as_mut().unwrap().refresh();
+            drop(monitor);
+        }
+
+        #[test]
+        fn diagnose_macos_environment_reports_balanced_tap_cleanup() {
+            let diag = diagnose_macos_environment().expect("diagnostics should run on macOS");
+            assert!(diag.power_notifier_ok);
+            assert!(diag.tap_teardown_balanced);
+            assert!(!diag.note.is_empty());
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use platform::{MacKeyboardBackend, MacKeyboardThread};
+pub use platform::{
+    MacKeyboardBackend, MacKeyboardThread, diagnose_macos_environment, probe_permissions,
+};
+
+#[cfg(not(target_os = "macos"))]
+pub fn probe_permissions() -> Result<MacPermissionStatus, MacBackendError> {
+    Err(MacBackendError::UnsupportedPlatform)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn diagnose_macos_environment() -> Result<MacDiagnostics, MacBackendError> {
+    Err(MacBackendError::UnsupportedPlatform)
+}
 
 #[cfg(not(target_os = "macos"))]
 pub struct MacKeyboardBackend;
