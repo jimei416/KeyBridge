@@ -8,13 +8,14 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 
 - 平台无关键盘规则引擎，包含单键映射、Tap-Hold、虚拟层、松开触发、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
 - macOS 会话级 `CGEventTap` 键盘后端（含显式生命周期状态机、有界退避恢复、RAII Tap/RunLoop/定时器清理、IOKit 睡眠/唤醒通知、`IOHIDManager` 键盘枚举与拔出安全释放、无弹窗权限预检），以及 Windows `WH_KEYBOARD_LL` 与 `SendInput` 键盘后端。
+- App Alias、应用专属规则、显式优先级和基础层离线查询。前台观察器按需启用，macOS 和 Windows 的实际切换效果仍待验收。
 - TOML schema v1 校验、原生文件变化监听、原子快照替换和配置错误回滚。
 - 前台运行的 `keybridge-daemon` 命令行服务，支持 `--diagnose` 环境诊断、结构化健康状态输出（仅在离散状态变更时打印）；配置变化后会重启后端并在启动失败时尝试恢复旧配置。
 
 ### 当前限制
 
 - 只有键盘路径，鼠标按键、滚轮和拖拽映射尚未实现。
-- 没有 Tauri 配置界面、托盘、登录自启、权限引导、游戏退避或上下文规则。
+- 没有 Tauri 配置界面、托盘、登录自启、权限引导、游戏退避、窗口标题或窗口类名匹配。
 - Windows 代码已做 GNU 目标交叉编译检查，但未在 Windows 实机验证。macOS 正式签名身份、LaunchAgent 登录启动、运行时权限撤销、带按住键的物理睡眠/唤醒与热插拔以及长时间稳态 RSS/CPU 仍尚未实机验收。
 - Windows 低级 Hook 不提供物理键盘设备句柄，当前不能按多把物理键盘区分规则。
 
@@ -48,6 +49,33 @@ cargo run -p keybridge-daemon -- --config examples/minimal-config.toml
 ```
 
 示例规则将 Caps Lock 短按映射为 Escape，长按映射为 Left Control。按 `Ctrl+Alt+Shift+Escape` 会暂停映射并透传键盘输入。重新启动服务或保存有效配置可以恢复映射。按 `Ctrl+C` 退出服务。服务目前以前台进程运行，尚未安装为后台登录服务。
+
+## 按应用映射同一个键
+
+[应用示例](examples/apps.toml) 将 F6（HID 63）映射到不同的键。可以先离线查询，不启动键盘后端，也不需要输入权限。
+
+```sh
+cargo run -p keybridge-daemon -- --config examples/apps.toml --check-config
+cargo run -p keybridge-daemon -- --config examples/apps.toml --explain-key 63 --app-id com.google.Chrome
+```
+
+Windows 上把最后一个参数换成 `chrome.exe`。省略 `--app-id` 只查询全局规则。查询使用当前平台的标识，模拟基础层首次按下，不读取当前窗口或运行中服务的按住状态。
+
+| 应用 | 示例规则序号 | 预期输出 |
+|---|---|---|
+| Safari（macOS）或 Edge（Windows） | 2 | Home |
+| VS Code | 3 | End |
+| Chrome | 4 | Page Down |
+| 其他或无法识别的应用 | 1 | Esc |
+
+Chrome 同时属于 `browser` 和 `chrome`，第 4 条规则的 `priority = 10` 高于第 2 条的默认值 0。查询结果中的 `rule=4` 表示第 4 个 `[[rules]]`，`KeyCode(78)` 表示 Page Down。若没有匹配项，结果为 `action=forward`。
+
+- 在 `[apps.别名]` 中填写 `macos` 的 Bundle ID 列表和 `windows` 的可执行文件名列表。至少填写一端。标识忽略大小写，按完整值匹配，不支持路径和通配符。规则的 `app` 填写已定义的别名，省略表示全局。
+- 从最近激活的虚拟层向基础层回退。每层内先选应用专属规则，再选全局规则。同作用域内优先级数值较大者生效。若任一平台存在同层、同键、同作用域且同优先级的重叠，整份配置会被拒绝。
+- 按住期间切换应用，连发和松开沿用首次按下时的决定。由应用专属规则激活的层只对当时的应用标识可见。全局切层规则仍跨应用生效。
+- macOS 的 `--caps-lock-via-f18` 会修改键盘级映射。即使只有某个应用使用 Caps Lock，其他应用收到的未命中事件也可能是 F18。应用示例不需要该选项。
+
+确认环境权限后可运行 `cargo run -p keybridge-daemon -- --config examples/apps.toml`。使用 `--diagnose` 时，`foreground_initial=identified` 仅表示读到了初始前台标识，`not_requested` 表示此平台没有应用规则。识别失败时只匹配全局规则。系统前台通知存在延迟，快速切换窗口时的首键仍待实测。
 
 ## 进阶键盘示例
 

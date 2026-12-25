@@ -90,7 +90,7 @@ IPC 采用 Windows Named Pipe、macOS/Linux Unix Domain Socket。服务端校验
 
 建议使用 TOML，根节点带 `schema_version` 和 `profile`。物理键码与逻辑动作分开保存，配置中使用 `Primary`、`Secondary` 这类语义修饰键。Windows 和 Linux 将 `Primary` 编译为 Ctrl，macOS 编译为 Command。设备规则优先使用稳定设备标识，路径或临时句柄只用于当前会话。
 
-当前 Rust 配置 crate 已冻结 schema v1 的最小键盘规则格式。按键值为 USB HID Keyboard/Keypad Usage ID，使用十进制整数。v1 已支持单键映射、Tap-Hold、虚拟层和松开触发。语义修饰键、应用、设备、chord、文本与命令动作尚未进入解析器。
+当前 Rust 配置 crate 已冻结 schema v1 的最小键盘规则格式。按键值为 USB HID Keyboard/Keypad Usage ID，使用十进制整数。v1 已支持单键映射、Tap-Hold、虚拟层、松开触发、App Alias 和内部规则优先级。语义修饰键、设备、chord、文本与命令动作尚未进入解析器。
 
 ```toml
 schema_version = 1
@@ -101,7 +101,7 @@ from = 57
 action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_other_key = true }
 ```
 
-`type = "key"` 要求 `to`；`type = "tap_hold"` 要求 `tap`、`hold` 和大于零的 `timeout_ms`。`hold_on_other_key` 默认为 `true`。空规则列表表示不启用任何映射。键码必须属于当前 macOS 与 Windows 键盘适配器共同支持的 USB HID usage 范围（`0x04..=0x31`、`0x33..=0x45`、`0x4a..=0x4b`、`0x4d..=0x63`、`0xe0..=0xe7`）。未识别字段、同层重复来源、无效映射和不支持的 schema 版本都会拒绝整份配置。
+`type = "key"` 要求 `to`；`type = "tap_hold"` 要求 `tap`、`hold` 和大于零的 `timeout_ms`。`hold_on_other_key` 默认为 `true`。空规则列表表示不启用任何映射。键码必须属于当前 macOS 与 Windows 键盘适配器共同支持的 USB HID usage 范围（`0x04..=0x31`、`0x33..=0x45`、`0x4a..=0x4b`、`0x4d..=0x63`、`0xe0..=0xe7`）。未识别字段、同层同作用域同优先级的重复来源、无效映射和不支持的 schema 版本都会拒绝整份配置。
 
 虚拟层和松开触发已通过自动化测试，仍待平台实测。示例见 [navigation.toml](../examples/navigation.toml)。
 
@@ -109,7 +109,11 @@ action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_ot
 - 引擎按后端提供的 DeviceId 隔离层状态。后端合并键盘时层也会共享。优先匹配最近激活的层，逐层回退到基础层。首次按下确定输出或透传，连发和松开沿用该决定。普通键首次按下后消耗该设备的单次层，修饰键和切层键除外。
 - `on_release` 要求 `to`。按下和连发均被拦截，匹配的松开触发一次按下与松开。若其他规则仍持有目标键，跳过此次瞬时输出。暂停、设备释放、全量释放均清除对应的层状态和待触发动作。
 
-建议规则优先级从高到低为：设备 + 应用、应用、设备、全局。若同级规则冲突，校验直接报错，不用不透明的“最后一条覆盖前一条”。逻辑应用 alias 的平台匹配列表可以包含多个标识，并能在 GUI 中从正在运行的应用列表选择。
+应用规则见 [apps.toml](../examples/apps.toml)。`[apps.<alias>]` 至少声明一个 macOS Bundle ID 或 Windows 可执行文件名。同一列表内标识按 Unicode 小写去重，重复项报错。规则以可选的 `app` 引用别名，缺少本平台标识时该规则不参与本平台匹配。未定义别名会拒绝编译。显式 `priority` 为有符号 32 位整数，默认 0。
+
+编译时分别校验两端，展开别名并为每个具体标识分配快照内编号，0 表示全局。按层、来源键和应用编号预选最高优先级规则。同一槽位的同分规则即使被更高优先级覆盖也报错。按平台检查层入口和层规则的可达性，互斥应用可复用切层键。运行时仅保留本平台索引。紧急逃生和暂停优先于规则。先按激活顺序从新到旧查层，最后查基础层。每层先查应用再查全局，优先级只在同一作用域内比较。设备条件后续再扩展为设备 + 应用、应用、设备、全局。
+
+应用专属切层动作绑定首次按下时的具体应用编号，包括延迟判定的 `tap_layer`。切换应用会隐藏这些层，不会消耗其他应用的单次层。切回时仍有效的层重新可见。按住切层键在其他应用松开也会结束该次切层。
 
 ### 4.2 安全热重载
 
@@ -152,7 +156,8 @@ action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_ot
 
 **上下文与游戏退避**
 
-- 用前台窗口所属进程标识建立应用上下文，并订阅前台切换通知。进入用户排除名单或已知受保护游戏时，切入 `Disarmed` 状态并卸载键鼠低级钩子，由独立前台窗口观察器等待离开该应用后再恢复。提供手动“游戏模式”开关，便于启动游戏前先卸载钩子。检测不确定或进程无法识别时，对高风险 Profile 默认纯透传。
+- 应用规则已接入独立消息线程上的 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)`。启动和切换时读取前台窗口所属 PID，以 `PROCESS_QUERY_LIMITED_INFORMATION` 调用 `QueryFullProcessImageNameW` 并仅用文件名匹配。窗口失效、权限不足、观察器不可用时回退全局。只通过 Windows GNU 目标交叉检查，未验证实机通知、提权窗口和安全桌面。
+- 以下游戏退避仍是设计目标。进入用户排除名单或已知受保护游戏时，切入 `Disarmed` 状态并卸载键鼠低级钩子，由独立前台窗口观察器等待离开该应用后再恢复。提供手动“游戏模式”开关，便于启动游戏前先卸载钩子。检测不确定或进程无法识别时，对高风险 Profile 默认纯透传。
 - 全屏状态只作为附加信号，不作为游戏/反作弊识别的充分条件。不要扫描或读写游戏进程内存，不做 DLL 注入，不使用内核过滤驱动。
 - 应用排除配置能明确承诺“KeyBridge 不主动重映射此应用的事件”。它不能保证第三方反作弊忽略钩子注册或系统输入注入。需要每个目标游戏实测和发布支持清单。
 
@@ -168,6 +173,10 @@ action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_ot
 - 使用 Core Graphics `CGEventTap` 在会话级监视与过滤键盘、鼠标和滚轮事件。事件 tap 放入 CFRunLoop，回调中同步完成最小状态转换；当 tap 被系统禁用时处理 disabled 通知并尝试恢复，且在权限撤销时进入纯透传状态。Apple 文档说明事件 tap 可处于事件流中的不同位置，tap 不响应或被禁用时会收到 disabled 事件。
 - 使用 `IOHIDManager` 做物理设备枚举、匹配和设备输入/插拔通知。公开 API 可注册设备匹配、设备移除和输入值回调，但这不等价于拥有全局事件过滤能力。
 - 需要按实际调用路径引导用户授予 Input Monitoring 和/或 Accessibility 权限。Apple 将 Input Monitoring 定义为允许应用在其他应用前台时监视键盘、鼠标或触控板输入，`CGEventTapCreate` 对键盘事件还要求 root 或启用辅助设备访问。具体授权组合需按目标 macOS 版本和签名分发方式验证。会话级 event tap 不采用仅 root 可创建的 HID 入口。权限不可用时只展示引导，不以 root 常驻服务作为默认补救方式。
+- 应用规则通过 AppKit 的 `NSWorkspace.notificationCenter` 监听应用激活与失活、睡眠唤醒及会话切换。服务主线程在原有等待窗口内运行默认模式 RunLoop，初始化及激活时读取 `frontmostApplication.bundleIdentifier`，失活时清空，后端退出时注销。EventTap 线程不调用 AppKit。
+
+### 5.3 Linux（后续版本）
+
 - 应用上下文优先读取 X11/EWMH 前台窗口、进程和窗口标题。不同桌面环境的窗口属性差异用能力探测处理。
 
 **Wayland**
@@ -182,7 +191,9 @@ action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_ot
 
 ### 6.1 上下文模型
 
-输入事件的匹配上下文包括逻辑应用、平台应用标识、窗口标题条件、物理设备 selector、Profile 和 layer。匹配顺序明确且可在事件监视器中展示。无法读取前台应用、窗口标题或设备 ID 时，规则引擎记录“上下文未知”，不猜测命中。
+当前只在本平台有应用规则时绑定独立的前台发布端。观察器将标识解析成数字并原子发布，输入线程只在新按下需要匹配时读取一次。应用未知时使用编号 0。不记录前台标识、窗口标题或逐键文本。通知异步到达，切换瞬间可能读到旧值或暂时回退全局。普通应用规则不能作为安全隔离或游戏退避机制。
+
+目标匹配上下文包括逻辑应用、平台应用标识、窗口标题条件、物理设备 selector、Profile 和 layer。匹配顺序明确且可在事件监视器中展示。无法读取前台应用、窗口标题或设备 ID 时，规则引擎记录“上下文未知”，不猜测命中。
 
 应用别名按平台存储 Bundle ID、可执行文件名/路径、Linux desktop ID 或进程名。导入其他平台配置时，缺少别名映射不会使全配置失效，相关 app 规则显示未匹配并回落全局规则。
 
@@ -217,7 +228,7 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 
 内部规则从配置快照生成索引。外部发现器按需运行，独立于输入回调，结果只用于展示和分析。记录原始键位及修饰键、键盘布局、规范化按键或序列、命令、来源、上下文、启用状态、采集时间和可编辑范围。缺失信息保持未知。默认绑定参考表与本机实测分开展示。避免收集动态菜单中的文件名等敏感内容。
 
-按键相同或存在序列前缀关系时再比较上下文。互斥条件排除冲突，未知条件只提示可能重叠。预览与运行时共用内部规则解析逻辑。安全约束先行，保留现有虚拟层回退语义，按 4.1 的作用域顺序匹配，同层同作用域内按显式优先级降序选择。无法区分的同级重叠规则拒绝发布。外部绑定不参与内部排序。现有 schema v1 仍拒绝同层重复来源，优先级和条件编辑待实现。
+按键相同或存在序列前缀关系时再比较上下文。互斥条件排除冲突，未知条件只提示可能重叠。预览与运行时共用内部规则解析逻辑。安全约束先行，保留现有虚拟层回退语义，按 4.1 的作用域顺序匹配，同层同作用域内按显式优先级降序选择。无法区分的同级重叠规则拒绝发布。外部绑定不参与内部排序。当前 `--explain-key <HID> [--app-id <标识>]` 使用独立引擎的基础层，复用运行时只读查找，返回规则序号、作用域、优先级和动作。尚未模拟待决长按、连发或运行中层状态。外部冲突分析和可视化编辑待实现。
 
 | 平台 | 发现路径和验证状态 |
 |---|---|
@@ -247,7 +258,7 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 | 平台 | 事件驱动接口 | 收到通知后的动作 |
 |---|---|---|
 | Windows | `WM_POWERBROADCAST`（`PBT_APMSUSPEND`、`PBT_APMRESUMEAUTOMATIC`）、Raw Input 的 `WM_INPUT_DEVICE_CHANGE`、`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` | suspend 前清理 pending 状态。resume 后重建失效对象并重枚举设备。设备到达/移除时更新设备集合。前台窗口变更时更新应用上下文或卸载游戏排除规则下的输入钩子。 |
-| macOS | IOKit `IORegisterForSystemPower`（`kIOMessageCanSystemSleep` / `kIOMessageSystemWillSleep` / `kIOMessageSystemWillPowerOn` / `kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillNotSleep`）、`IOHIDManager` 设备匹配/移除 callback | 无头常驻服务直接在后端 `CFRunLoop` 上注册 IOKit 电源通知，避免引入 AppKit 依赖以控制常驻内存。睡眠前释放虚拟按键、停用并移除 event tap，随后立即调用 `IOAllowPowerChange`；唤醒后刷新 HID 键盘集合、重新检查权限并按有界退避恢复 event tap。 |
+| macOS | IOKit `IORegisterForSystemPower`（`kIOMessageCanSystemSleep` / `kIOMessageSystemWillSleep` / `kIOMessageSystemWillPowerOn` / `kIOMessageSystemHasPoweredOn` / `kIOMessageSystemWillNotSleep`）、`IOHIDManager` 设备匹配/移除 callback | 无头常驻服务直接在后端 `CFRunLoop` 上注册 IOKit 电源通知，电源通知路径独立于主线程的 AppKit 应用观察器。睡眠前释放虚拟按键、停用并移除 event tap，随后立即调用 `IOAllowPowerChange`；唤醒后刷新 HID 键盘集合、重新检查权限并按有界退避恢复 event tap。 |
 | Linux | systemd-logind `PrepareForSleep` D-Bus 信号、udev/libudev 设备事件 | 睡眠前释放虚拟按键。resume 后重新打开设备节点并重建 uinput 设备。设备增删时更新 grab 和规则映射。logind 信号不覆盖所有低层内核状态变化，设备文件失效时仍需触发重新枚举。 |
 
 - 监听用户会话锁定/解锁。进入锁屏或安全桌面时暂停上下文专用映射，回到活动会话后重新确定前台应用和设备状态。
@@ -333,6 +344,10 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 - 已实现：`keybridge-macos` 显式生命周期状态机（`BackoffPolicy` 有界退避、释放失败安全暂停、权限不足透传停靠）、RAII EventTap/RunLoopSource/Timer 清理与计数平衡、IOKit 电源通知与睡眠确认、`IOHIDManager` 键盘/小键盘枚举与拔出释放、`CGPreflight*`/`AXIsProcessTrusted` 无弹窗权限预检，以及 `keybridge-daemon --diagnose` 与离散状态变更健康输出。
 - 本机实测（macOS 27.2.1，arm64，`cargo run -p keybridge-daemon -- --config examples/minimal-config.toml --diagnose`）：`config=valid schema=1 profile=default`、`devices=enumerated(4)`、`power_notifier=ok`、`tap_teardown_balanced=true`；当进程仅具备 `listen_event_access=true` 而缺少 `post_event_access=false` / `accessibility_trusted=false` 时，主动拦截型 `CGEventTap` 创建失败（`event_tap=unavailable`，`overall=degraded`）。因此 `CGEventTapCreate` 仍作为最终权限真相源，且后续可收紧主动拦截态的 preflight 提示口径。
 - 仍待实机验收：带按住键状态的物理睡眠/唤醒循环、按住键期间热插拔外接 USB/蓝牙键盘、正式签名身份与 LaunchAgent 启动/权限撤销验证，以及 30 分钟稳态 RSS/空闲 CPU 测量。
+
+#### 前台应用验证（2026-12-25）
+
+macOS 27.2.1 arm64 上，`--diagnose` 配合 `examples/apps.toml` 返回 `foreground_initial=identified`，最小配置返回 `not_requested`。本次终端启动身份没有输入权限，`event_tap=unavailable`。独立通知中心的模拟测试覆盖发布、失活清空与注销。示例已离线验证四种 F6 命中和无映射透传。实际桌面切换时的首键与松开、正式签名和 LaunchAgent 启动、启用 AppKit 后的常驻内存仍待实测。
 
 #### macOS Caps Lock 输入验证（2026-12-25）
 
