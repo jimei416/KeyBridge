@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc,
@@ -15,6 +15,58 @@ use std::{
 use keybridge_config::{ConfigFileWatcher, WatchStatus};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConfigHealth {
+    schema_version: u32,
+    profile: String,
+    watcher_healthy: bool,
+    last_reload_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BackendHealthKey {
+    service: &'static str,
+    capture: String,
+    power: String,
+    devices: String,
+    permissions: String,
+    config_watcher_healthy: bool,
+    config_profile: String,
+    config_last_error: Option<String>,
+}
+
+struct BackendHealthSnapshot {
+    key: BackendHealthKey,
+    last_event_age: Option<Duration>,
+    counters: Option<String>,
+}
+
+impl BackendHealthSnapshot {
+    fn format_line(&self) -> String {
+        let age = match self.last_event_age {
+            Some(duration) => format!("{}ms", duration.as_millis()),
+            None => "none".to_owned(),
+        };
+        let error = self.key.config_last_error.as_deref().unwrap_or("none");
+        let base = format!(
+            "health service={} capture={} power={} devices={} permissions={} config_profile={} watcher_healthy={} last_reload_error=\"{}\" last_event_age={}",
+            self.key.service,
+            self.key.capture,
+            self.key.power,
+            self.key.devices,
+            self.key.permissions,
+            self.key.config_profile,
+            self.key.config_watcher_healthy,
+            error,
+            age
+        );
+        match &self.counters {
+            Some(counters) => format!("{base} {counters}"),
+            None => base,
+        }
+    }
+}
 
 enum RunningBackend {
     #[cfg(target_os = "macos")]
@@ -30,6 +82,83 @@ impl RunningBackend {
             Self::Mac(thread) => thread.is_finished(),
             #[cfg(target_os = "windows")]
             Self::Windows(thread) => thread.is_finished(),
+        }
+    }
+
+    fn health_snapshot(&self, config: &ConfigHealth) -> BackendHealthSnapshot {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Mac(thread) => {
+                use keybridge_macos::CaptureState;
+                let health = thread.health();
+                let service = match health.capture {
+                    CaptureState::Active => {
+                        if config.watcher_healthy {
+                            "running"
+                        } else {
+                            "degraded"
+                        }
+                    }
+                    CaptureState::SafePaused { .. } | CaptureState::Sleeping => "paused",
+                    CaptureState::Stopped => "stopped",
+                    CaptureState::Starting
+                    | CaptureState::Recovering { .. }
+                    | CaptureState::PermissionDenied
+                    | CaptureState::Failed { .. } => "degraded",
+                };
+                let devices = format_mac_devices(health.devices);
+                let permissions = format_mac_permissions(health.permissions);
+                let counters = format!(
+                    "taps={}/{} recreations={} sleep_wake={}/{} removals={} release_failures={}",
+                    health.tap_creations,
+                    health.tap_teardowns,
+                    health.tap_recreations,
+                    health.sleep_cycles,
+                    health.wake_cycles,
+                    health.device_removals,
+                    health.release_failures
+                );
+                BackendHealthSnapshot {
+                    key: BackendHealthKey {
+                        service,
+                        capture: format!("{:?}", health.capture),
+                        power: format!("{:?}", health.power),
+                        devices,
+                        permissions,
+                        config_watcher_healthy: config.watcher_healthy,
+                        config_profile: config.profile.clone(),
+                        config_last_error: config.last_reload_error.clone(),
+                    },
+                    last_event_age: health.last_valid_event_age(),
+                    counters: Some(counters),
+                }
+            }
+            #[cfg(target_os = "windows")]
+            Self::Windows(thread) => {
+                let finished = thread.is_finished();
+                let service = if finished {
+                    "stopped"
+                } else if config.watcher_healthy {
+                    "running"
+                } else {
+                    "degraded"
+                };
+                let capture = if finished { "Stopped" } else { "Active" }.to_owned();
+                BackendHealthSnapshot {
+                    key: BackendHealthKey {
+                        service,
+                        capture,
+                        power: "Awake".to_owned(),
+                        devices: "UnsupportedByLlHook".to_owned(),
+                        permissions: "NotApplicable".to_owned(),
+                        config_watcher_healthy: config.watcher_healthy,
+                        config_profile: config.profile.clone(),
+                        config_last_error: config.last_reload_error.clone(),
+                    },
+                    last_event_age: None,
+                    counters: None,
+                }
+            }
         }
     }
 
@@ -65,15 +194,15 @@ fn run() -> Result<(), String> {
     }
     let config_path = options.config.unwrap_or_else(default_config_path);
     if options.check_config {
-        let source = std::fs::read_to_string(&config_path)
-            .map_err(|error| format!("cannot read {}: {error}", config_path.display()))?;
-        let config = keybridge_config::compile_toml(&source)
-            .map_err(|error| format!("invalid configuration: {error}"))?;
+        let config = load_and_compile_config(&config_path)?;
         println!(
             "configuration valid, schema {}, profile {}",
             config.schema_version, config.profile
         );
         return Ok(());
+    }
+    if options.diagnose {
+        return run_diagnostics(&config_path);
     }
 
     ctrlc::set_handler(|| STOP_REQUESTED.store(true, Ordering::Release))
@@ -83,12 +212,22 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("cannot start config watcher: {error:?}"))?;
     let store = watcher.store();
     let mut active_config = store.snapshot();
+    let mut config_health = ConfigHealth {
+        schema_version: active_config.schema_version,
+        profile: active_config.profile.clone(),
+        watcher_healthy: true,
+        last_reload_error: None,
+    };
     let mut backend = start_backend(active_config.new_engine())?;
     println!(
-        "KeyBridge keyboard backend active, profile {}, config {}",
+        "KeyBridge keyboard backend active, schema {}, profile {}, config {}",
+        active_config.schema_version,
         active_config.profile,
         config_path.display()
     );
+    let initial_health = backend.health_snapshot(&config_health);
+    println!("{}", initial_health.format_line());
+    let mut last_health_key = initial_health.key;
 
     while !STOP_REQUESTED.load(Ordering::Acquire) {
         if backend.is_finished() {
@@ -109,14 +248,21 @@ fn run() -> Result<(), String> {
                     Ok(restarted) => {
                         backend = restarted;
                         active_config = replacement;
+                        config_health.schema_version = active_config.schema_version;
+                        config_health.profile = profile.clone();
+                        config_health.watcher_healthy = true;
+                        config_health.last_reload_error = None;
                         println!("configuration applied, profile {profile}");
                     }
                     Err(error) => {
                         eprintln!("new configuration backend failed: {error}");
+                        config_health.last_reload_error = Some(error);
                         match start_backend(previous.new_engine()) {
                             Ok(recovered) => {
                                 backend = recovered;
                                 active_config = previous;
+                                config_health.schema_version = active_config.schema_version;
+                                config_health.profile = active_config.profile.clone();
                                 eprintln!("restored previous profile {}", active_config.profile);
                             }
                             Err(recovery_error) => {
@@ -129,9 +275,12 @@ fn run() -> Result<(), String> {
                 }
             }
             Ok(WatchStatus::ReloadRejected { message }) => {
+                config_health.last_reload_error = Some(message.clone());
                 eprintln!("configuration rejected, previous rules remain active: {message}");
             }
             Ok(WatchStatus::WatchError { message }) => {
+                config_health.watcher_healthy = false;
+                config_health.last_reload_error = Some(message.clone());
                 eprintln!("configuration watcher error: {message}");
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -139,11 +288,116 @@ fn run() -> Result<(), String> {
                 return Err("configuration watcher stopped unexpectedly".into());
             }
         }
+
+        let current_health = backend.health_snapshot(&config_health);
+        if current_health.key != last_health_key {
+            println!("{}", current_health.format_line());
+            last_health_key = current_health.key;
+        }
     }
 
+    let final_health = backend.health_snapshot(&config_health);
     backend.stop()?;
+    println!("{}", final_health.format_line());
     println!("KeyBridge stopped");
     Ok(())
+}
+
+fn load_and_compile_config(config_path: &Path) -> Result<keybridge_config::CompiledConfig, String> {
+    let source = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("cannot read {}: {error}", config_path.display()))?;
+    keybridge_config::compile_toml(&source)
+        .map_err(|error| format!("invalid configuration: {error}"))
+}
+
+fn run_diagnostics(config_path: &Path) -> Result<(), String> {
+    let config = load_and_compile_config(config_path)?;
+    #[cfg(target_os = "macos")]
+    {
+        let diag = keybridge_macos::diagnose_macos_environment()
+            .map_err(|error| format!("macOS diagnostics failed: {error:?}"))?;
+        let overall = if diag.power_notifier_ok && diag.event_tap_ok && diag.tap_teardown_balanced {
+            "ready"
+        } else {
+            "degraded"
+        };
+        println!("overall={overall}");
+        println!(
+            "config=valid schema={} profile={}",
+            config.schema_version, config.profile
+        );
+        println!(
+            "permissions listen_event_access={} post_event_access={} accessibility_trusted={}",
+            diag.permissions.listen_event_access,
+            diag.permissions.post_event_access,
+            diag.permissions.accessibility_trusted
+        );
+        println!("devices={}", format_mac_devices(diag.devices));
+        println!(
+            "power_notifier={}",
+            if diag.power_notifier_ok {
+                "ok"
+            } else {
+                "unavailable"
+            }
+        );
+        println!(
+            "event_tap={}",
+            if diag.event_tap_ok {
+                "ok"
+            } else if !diag.permissions.capture_likely_permitted() {
+                "unavailable (permission_denied)"
+            } else {
+                "unavailable"
+            }
+        );
+        println!("tap_teardown_balanced={}", diag.tap_teardown_balanced);
+        println!("note={}", diag.note);
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        println!("overall=limited");
+        println!(
+            "config=valid schema={} profile={}",
+            config.schema_version, config.profile
+        );
+        println!("devices=UnsupportedByLlHook");
+        println!("power_notifier=not_implemented");
+        println!("event_tap=not_applicable");
+        println!(
+            "note=Windows backend uses WH_KEYBOARD_LL and has not yet been validated on real Windows hardware"
+        );
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = config;
+        Err("the first release supports macOS and Windows only".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn format_mac_devices(devices: keybridge_macos::DeviceEnumerationState) -> String {
+    match devices {
+        keybridge_macos::DeviceEnumerationState::NotStarted => "not_started".to_owned(),
+        keybridge_macos::DeviceEnumerationState::Enumerated { keyboard_count } => {
+            format!("enumerated({keyboard_count})")
+        }
+        keybridge_macos::DeviceEnumerationState::Unavailable { io_return } => {
+            format!("unavailable(io_return={io_return})")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn format_mac_permissions(permissions: keybridge_macos::MacPermissionStatus) -> String {
+    format!(
+        "listen={},post={},ax={}",
+        permissions.listen_event_access,
+        permissions.post_event_access,
+        permissions.accessibility_trusted
+    )
 }
 
 fn start_backend(engine: keybridge_engine::Engine) -> Result<RunningBackend, String> {
@@ -152,7 +406,13 @@ fn start_backend(engine: keybridge_engine::Engine) -> Result<RunningBackend, Str
         keybridge_macos::MacKeyboardBackend::new(engine)
             .spawn()
             .map(RunningBackend::Mac)
-            .map_err(|error| format!("cannot start macOS keyboard backend: {error:?}"))
+            .map_err(|error| match error {
+                keybridge_macos::MacBackendError::PermissionDenied(perms) => format!(
+                    "macOS input permissions denied (listen_event_access={}, post_event_access={}, accessibility_trusted={}). Verify with the final signed app or LaunchAgent identity, not only terminal runs",
+                    perms.listen_event_access, perms.post_event_access, perms.accessibility_trusted
+                ),
+                other => format!("cannot start macOS keyboard backend: {other:?}"),
+            })
     }
     #[cfg(target_os = "windows")]
     {
@@ -171,6 +431,7 @@ fn start_backend(engine: keybridge_engine::Engine) -> Result<RunningBackend, Str
 struct Options {
     config: Option<PathBuf>,
     check_config: bool,
+    diagnose: bool,
     help: bool,
 }
 
@@ -178,6 +439,7 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
     let mut options = Options {
         config: None,
         check_config: false,
+        diagnose: false,
         help: false,
     };
     let mut arguments = arguments;
@@ -190,6 +452,7 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
                 options.config = Some(PathBuf::from(path));
             }
             "--check-config" => options.check_config = true,
+            "--diagnose" => options.diagnose = true,
             "--help" | "-h" => options.help = true,
             _ => return Err(format!("unknown argument {argument}")),
         }
@@ -222,9 +485,10 @@ fn default_config_path() -> PathBuf {
 fn print_help() {
     println!(
         "KeyBridge keyboard service\n\n\
-         Usage: keybridge-daemon [--config <path>] [--check-config]\n\n\
+         Usage: keybridge-daemon [--config <path>] [--check-config] [--diagnose]\n\n\
          --config <path>  Use a TOML configuration file\n\
          --check-config   Validate the file and exit\n\
+         --diagnose       Probe configuration, permissions, devices, and backend readiness\n\
          --help           Show this help"
     );
 }
@@ -236,7 +500,7 @@ mod tests {
     #[test]
     fn parses_config_and_validation_options() {
         let options = parse_arguments(
-            ["--config", "./keys.toml", "--check-config"]
+            ["--config", "./keys.toml", "--check-config", "--diagnose"]
                 .into_iter()
                 .map(str::to_owned),
         )
@@ -246,6 +510,7 @@ mod tests {
             "./keys.toml"
         );
         assert!(options.check_config);
+        assert!(options.diagnose);
     }
 
     #[test]
