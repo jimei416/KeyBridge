@@ -25,56 +25,10 @@ pub use lifecycle::{
 #[cfg(not(target_os = "macos"))]
 use keybridge_engine::Engine;
 #[cfg(any(target_os = "macos", test))]
-use std::collections::HashSet;
-
+use keybridge_engine::OutputTracker;
 use keybridge_model::KeyCode;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 use keybridge_model::{OutputKeyEvent, PressState};
-
-#[cfg(any(target_os = "macos", test))]
-#[derive(Default)]
-struct OutputTracker {
-    held: HashSet<KeyCode>,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl OutputTracker {
-    fn emit(
-        &mut self,
-        outputs: impl IntoIterator<Item = OutputKeyEvent>,
-        mut post: impl FnMut(OutputKeyEvent) -> bool,
-    ) -> bool {
-        for output in outputs {
-            if !post(output) {
-                return false;
-            }
-            match output.state {
-                PressState::Down => {
-                    self.held.insert(output.key);
-                }
-                PressState::Up => {
-                    self.held.remove(&output.key);
-                }
-            }
-        }
-        true
-    }
-
-    fn release_all(&mut self, mut post: impl FnMut(OutputKeyEvent) -> bool) -> bool {
-        let mut succeeded = true;
-        for key in self.held.iter().copied().collect::<Vec<_>>() {
-            if post(OutputKeyEvent {
-                key,
-                state: PressState::Up,
-            }) {
-                self.held.remove(&key);
-            } else {
-                succeeded = false;
-            }
-        }
-        succeeded
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MacBackendError {
@@ -1166,27 +1120,14 @@ mod platform {
                 let result = match processed {
                     Ok(result) => result,
                     Err(_) => {
-                        let releases = engine_state.release_all().outputs;
-                        if let Ok(mut tracker) = context.output_tracker.try_borrow_mut() {
-                            let _ = tracker.emit(releases, |output| {
-                                post_key_event(
-                                    &context.source,
-                                    proxy,
-                                    output.key,
-                                    output.state,
-                                    true,
-                                )
-                            });
-                            let _ = tracker.release_all(|output| {
-                                post_key_event(
-                                    &context.source,
-                                    proxy,
-                                    output.key,
-                                    output.state,
-                                    true,
-                                )
-                            });
-                        }
+                        drop(engine_state);
+                        let _ = release_engine_outputs(
+                            &context.engine,
+                            &context.output_tracker,
+                            &context.source,
+                            proxy,
+                            true,
+                        );
                         context.push_event(PendingEvent::Fatal {
                             reason: FailureReason::EngineError,
                         });
@@ -1197,7 +1138,6 @@ mod platform {
                 let disposition = result.original;
                 let emergency_paused = engine_state.is_paused();
                 let Ok(mut output_tracker) = context.output_tracker.try_borrow_mut() else {
-                    let _ = engine_state.release_all();
                     context.push_event(PendingEvent::Fatal {
                         reason: FailureReason::OutputInjectionFailed,
                     });
@@ -1211,10 +1151,16 @@ mod platform {
                         post_key_event(&context.source, proxy, output.key, output.state, false)
                     },
                 );
+                output_tracker.observe_input(
+                    keycode,
+                    state,
+                    disposition,
+                    engine_state.physical_modifiers(),
+                );
                 if output_ok
                     && disposition == OriginalDisposition::Forward
-                    && (output_tracker.held.contains(&KeyCode(0xe0))
-                        || output_tracker.held.contains(&KeyCode(0xe4)))
+                    && (output_tracker.modifiers().contains(KeyCode(0xe0))
+                        || output_tracker.modifiers().contains(KeyCode(0xe4)))
                 {
                     event.set_flags(event.get_flags() | CGEventFlags::CGEventFlagControl);
                 }
@@ -1371,7 +1317,6 @@ mod platform {
         let result = match engine.tick(now_ns) {
             Ok(result) => result,
             Err(_) => {
-                let _ = engine.release_all();
                 drop(engine);
                 let _ = release_engine_outputs(
                     &context.engine,
@@ -1387,7 +1332,6 @@ mod platform {
             }
         };
         let Ok(mut output_tracker) = context.output_tracker.try_borrow_mut() else {
-            let _ = engine.release_all();
             context.push_event(PendingEvent::Fatal {
                 reason: FailureReason::OutputInjectionFailed,
             });
@@ -1426,17 +1370,13 @@ mod platform {
         let Ok(mut tracker) = output_tracker.try_borrow_mut() else {
             return false;
         };
-        let releases = match engine.try_borrow_mut() {
-            Ok(mut engine) => engine.release_all().outputs,
-            Err(_) => return false,
+        let Ok(mut engine) = engine.try_borrow_mut() else {
+            return false;
         };
-        let emitted = tracker.emit(releases, |output| {
+        engine.release_all();
+        tracker.release_all(|output, _| {
             post_key_event(source, proxy, output.key, output.state, use_session_post)
-        });
-        let released = tracker.release_all(|output| {
-            post_key_event(source, proxy, output.key, output.state, use_session_post)
-        });
-        emitted && released
+        })
     }
 
     fn emit_engine_outputs(
@@ -1445,12 +1385,11 @@ mod platform {
         outputs: Vec<OutputKeyEvent>,
         mut post: impl FnMut(OutputKeyEvent) -> bool,
     ) -> bool {
-        if tracker.emit(outputs, &mut post) {
+        if tracker.emit(outputs, |output, _| post(output)) {
             return true;
         }
-        let releases = engine.release_all().outputs;
-        let _ = tracker.emit(releases, &mut post);
-        let _ = tracker.release_all(post);
+        engine.release_all();
+        let _ = tracker.release_all(|output, _| post(output));
         false
     }
 
@@ -1712,10 +1651,10 @@ mod tests {
                 state: PressState::Up,
             },
         ];
-        let emitted = tracker.emit(tap, |event| event.state == PressState::Down);
+        let emitted = tracker.emit(tap, |event, _| event.state == PressState::Down);
         assert!(!emitted);
         let mut releases = Vec::new();
-        assert!(tracker.release_all(|event| {
+        assert!(tracker.release_all(|event, _| {
             releases.push(event);
             true
         }));

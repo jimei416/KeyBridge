@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod modifiers;
+mod output;
+pub use output::OutputTracker;
 mod rules;
 pub use modifiers::{ModifierKeys, Modifiers};
 

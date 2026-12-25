@@ -15,56 +15,8 @@ pub use foreground::diagnose_foreground;
 #[cfg(not(target_os = "windows"))]
 use keybridge_engine::Engine;
 #[cfg(any(target_os = "windows", test))]
-use std::collections::HashSet;
-
+use keybridge_engine::OutputTracker;
 use keybridge_model::KeyCode;
-#[cfg(any(target_os = "windows", test))]
-use keybridge_model::{OutputKeyEvent, PressState};
-
-#[cfg(any(target_os = "windows", test))]
-#[derive(Default)]
-struct OutputTracker {
-    held: HashSet<KeyCode>,
-}
-
-#[cfg(any(target_os = "windows", test))]
-impl OutputTracker {
-    fn emit(
-        &mut self,
-        outputs: impl IntoIterator<Item = OutputKeyEvent>,
-        mut post: impl FnMut(OutputKeyEvent) -> bool,
-    ) -> bool {
-        for output in outputs {
-            if !post(output) {
-                return false;
-            }
-            match output.state {
-                PressState::Down => {
-                    self.held.insert(output.key);
-                }
-                PressState::Up => {
-                    self.held.remove(&output.key);
-                }
-            }
-        }
-        true
-    }
-
-    fn release_all(&mut self, mut post: impl FnMut(OutputKeyEvent) -> bool) -> bool {
-        let mut succeeded = true;
-        for key in self.held.iter().copied().collect::<Vec<_>>() {
-            if post(OutputKeyEvent {
-                key,
-                state: PressState::Up,
-            }) {
-                self.held.remove(&key);
-            } else {
-                succeeded = false;
-            }
-        }
-        succeeded
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowsBackendError {
@@ -363,6 +315,12 @@ mod platform {
                 return callback_result(disposition, code, wparam, lparam);
             }
 
+            hook_state.output_tracker.observe_input(
+                key,
+                state,
+                disposition,
+                hook_state.engine.physical_modifiers(),
+            );
             if !update_tap_hold_timer(hook_state) {
                 release_engine_outputs(&mut hook_state.engine, &mut hook_state.output_tracker);
                 stop_timer(hook_state);
@@ -423,7 +381,7 @@ mod platform {
         tracker: &mut super::OutputTracker,
         outputs: Vec<OutputKeyEvent>,
     ) -> bool {
-        if tracker.emit(outputs, |output| send_key(output.key, output.state)) {
+        if tracker.emit(outputs, |output, _| send_key(output.key, output.state)) {
             return true;
         }
         release_engine_outputs(engine, tracker);
@@ -431,10 +389,8 @@ mod platform {
     }
 
     fn release_engine_outputs(engine: &mut Engine, tracker: &mut super::OutputTracker) {
-        for release in engine.release_all().outputs {
-            let _ = tracker.emit([release], |output| send_key(output.key, output.state));
-        }
-        let _ = tracker.release_all(|output| send_key(output.key, output.state));
+        engine.release_all();
+        let _ = tracker.release_all(|output, _| send_key(output.key, output.state));
     }
 
     fn send_key(key: KeyCode, state: PressState) -> bool {
@@ -697,10 +653,10 @@ mod tests {
                 state: PressState::Up,
             },
         ];
-        let emitted = tracker.emit(tap, |event| event.state == PressState::Down);
+        let emitted = tracker.emit(tap, |event, _| event.state == PressState::Down);
         assert!(!emitted);
         let mut releases = Vec::new();
-        assert!(tracker.release_all(|event| {
+        assert!(tracker.release_all(|event, _| {
             releases.push(event);
             true
         }));
