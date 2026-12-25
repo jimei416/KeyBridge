@@ -37,14 +37,15 @@ mod platform {
         time::Instant,
     };
 
-    use keybridge_engine::{Engine, OriginalDisposition};
+    use keybridge_engine::{Engine, ModifierKeys, OriginalDisposition};
     use keybridge_model::{DeviceId, InputCode, InputEvent, KeyCode, OutputKeyEvent, PressState};
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
         UI::{
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-                KEYEVENTF_SCANCODE, SendInput,
+                GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+                KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+                VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
             },
             WindowsAndMessaging::{
                 CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
@@ -157,13 +158,33 @@ mod platform {
             }
             observer
         });
+        // 只在安装 Hook 前读取一次。回调中仅依据按下与松开事件维护状态。
+        let mut output_tracker = super::OutputTracker::default();
+        let mut keys = ModifierKeys::default();
+        let virtual_keys = [
+            VK_LCONTROL,
+            VK_LSHIFT,
+            VK_LMENU,
+            VK_LWIN,
+            VK_RCONTROL,
+            VK_RSHIFT,
+            VK_RMENU,
+            VK_RWIN,
+        ];
+        for (hid, vk) in (224..=231).zip(virtual_keys) {
+            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                keys = keys.with(KeyCode(hid), PressState::Down);
+            }
+        }
+        backend.engine.seed_modifiers(backend.device, keys);
+        output_tracker.seed(keys);
         HOOK_STATE.with(|state| {
             *state.borrow_mut() = Some(HookState {
                 engine: backend.engine,
                 device: backend.device,
                 origin: Instant::now(),
                 timer_id: None,
-                output_tracker: super::OutputTracker::default(),
+                output_tracker,
             });
         });
 
@@ -381,22 +402,47 @@ mod platform {
         tracker: &mut super::OutputTracker,
         outputs: Vec<OutputKeyEvent>,
     ) -> bool {
-        if tracker.emit(outputs, |output, _| send_key(output.key, output.state)) {
-            return true;
+        // 通常一次发送整个组合，避免多次 SendInput 之间混入其他输入。
+        // 同一批到期的 Tap-Hold 可能较多，因此固定栈缓冲区分批处理。
+        for batch in outputs.chunks(16) {
+            let mut inputs = [INPUT::default(); 16];
+            for (slot, &event) in inputs.iter_mut().zip(batch) {
+                let Some(input) = keyboard_input(event) else {
+                    release_engine_outputs(engine, tracker);
+                    return false;
+                };
+                *slot = input;
+            }
+            let sent = unsafe {
+                SendInput(
+                    batch.len() as u32,
+                    inputs.as_ptr(),
+                    size_of::<INPUT>() as i32,
+                )
+            } as usize;
+            for &event in batch.iter().take(sent) {
+                tracker.record_sent(event);
+            }
+            if sent != batch.len() {
+                release_engine_outputs(engine, tracker);
+                return false;
+            }
         }
-        release_engine_outputs(engine, tracker);
-        false
+        true
     }
 
     fn release_engine_outputs(engine: &mut Engine, tracker: &mut super::OutputTracker) {
         engine.release_all();
-        let _ = tracker.release_all(|output, _| send_key(output.key, output.state));
+        let _ = tracker.release_all(|event, _| {
+            let Some(input) = keyboard_input(event) else {
+                return false;
+            };
+            unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
+        });
     }
 
-    fn send_key(key: KeyCode, state: PressState) -> bool {
-        let Some((scan_code, extended)) = super::hid_to_scan_code(key) else {
-            return false;
-        };
+    fn keyboard_input(OutputKeyEvent { key, state }: OutputKeyEvent) -> Option<INPUT> {
+        let (scan_code, extended) = super::hid_to_scan_code(key)?;
         let mut flags = KEYEVENTF_SCANCODE;
         if state == PressState::Up {
             flags |= KEYEVENTF_KEYUP;
@@ -404,7 +450,7 @@ mod platform {
         if extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
-        let input = INPUT {
+        Some(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
                 ki: KEYBDINPUT {
@@ -415,8 +461,7 @@ mod platform {
                     dwExtraInfo: INJECTED_EVENT_TAG,
                 },
             },
-        };
-        unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
+        })
     }
 }
 
@@ -604,6 +649,26 @@ mod tests {
         ] {
             let (scan, extended) = hid_to_scan_code(key).expect("key should have a scan code");
             assert_eq!(scan_code_to_hid(scan, extended), Some(key));
+        }
+    }
+
+    #[test]
+    fn modifier_sides_round_trip_through_set_one_and_extended_bit() {
+        for (code, expected) in (224..=231).zip([
+            (0x1d, false),
+            (0x2a, false),
+            (0x38, false),
+            (0x5b, true),
+            (0x1d, true),
+            (0x36, false),
+            (0x38, true),
+            (0x5c, true),
+        ]) {
+            assert_eq!(hid_to_scan_code(KeyCode(code)), Some(expected));
+            assert_eq!(
+                scan_code_to_hid(expected.0, expected.1),
+                Some(KeyCode(code))
+            );
         }
     }
 
