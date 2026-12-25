@@ -17,7 +17,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use keybridge_engine::{Engine, KeyMapping, KeyRule, MappingAction, TapHoldMapping};
+use keybridge_engine::{Engine, KeyMapping, KeyRule, LayerMode, MappingAction, TapHoldMapping};
 use keybridge_model::KeyCode;
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -345,6 +345,7 @@ pub struct ConfigDocument {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RuleDocument {
+    pub layer: Option<u8>,
     pub from: u16,
     pub action: ActionDocument,
 }
@@ -352,6 +353,22 @@ pub struct RuleDocument {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionDocument {
+    Momentary {
+        target: u8,
+    },
+    Toggle {
+        target: u8,
+    },
+    OneShot {
+        target: u8,
+    },
+    TapLayer {
+        tap: u16,
+        target: u8,
+        timeout_ms: u64,
+        #[serde(default = "default_hold_on_other_key")]
+        hold_on_other_key: bool,
+    },
     Key {
         to: u16,
     },
@@ -366,6 +383,14 @@ pub enum ActionDocument {
 
 fn default_hold_on_other_key() -> bool {
     true
+}
+
+fn timeout_ns(from: u16, ms: u64) -> Result<u64, ConfigError> {
+    if ms == 0 {
+        return Err(ConfigError::ZeroTimeout { from });
+    }
+    ms.checked_mul(1_000_000)
+        .ok_or(ConfigError::TimeoutOverflow { from })
 }
 
 impl ConfigDocument {
@@ -384,6 +409,29 @@ impl ConfigDocument {
         for rule in self.rules {
             let from = valid_key_code("from", rule.from)?;
             let action = match rule.action {
+                ActionDocument::Momentary { target } => MappingAction::Layer {
+                    target,
+                    mode: LayerMode::Momentary,
+                },
+                ActionDocument::Toggle { target } => MappingAction::Layer {
+                    target,
+                    mode: LayerMode::Toggle,
+                },
+                ActionDocument::OneShot { target } => MappingAction::Layer {
+                    target,
+                    mode: LayerMode::OneShot,
+                },
+                ActionDocument::TapLayer {
+                    tap,
+                    target,
+                    timeout_ms,
+                    hold_on_other_key,
+                } => MappingAction::TapLayer {
+                    tap: valid_key_code("tap", tap)?,
+                    target,
+                    timeout_ns: timeout_ns(rule.from, timeout_ms)?,
+                    hold_on_other_key,
+                },
                 ActionDocument::Key { to } => MappingAction::Key(valid_key_code("to", to)?),
                 ActionDocument::TapHold {
                     tap,
@@ -391,12 +439,7 @@ impl ConfigDocument {
                     timeout_ms,
                     hold_on_other_key,
                 } => {
-                    if timeout_ms == 0 {
-                        return Err(ConfigError::ZeroTimeout { from: rule.from });
-                    }
-                    let timeout_ns = timeout_ms
-                        .checked_mul(1_000_000)
-                        .ok_or(ConfigError::TimeoutOverflow { from: rule.from })?;
+                    let timeout_ns = timeout_ns(rule.from, timeout_ms)?;
                     MappingAction::TapHold(TapHoldMapping {
                         tap: valid_key_code("tap", tap)?,
                         hold: valid_key_code("hold", hold)?,
@@ -405,11 +448,11 @@ impl ConfigDocument {
                     })
                 }
             };
-            rules.push(KeyRule { from, action });
+            rules.push((rule.layer, KeyRule { from, action }));
         }
 
-        let engine =
-            Engine::from_rules(rules).map_err(|error| ConfigError::Engine(format!("{error:?}")))?;
+        let engine = Engine::from_layered_rules(rules)
+            .map_err(|error| ConfigError::Engine(format!("{error:?}")))?;
         Ok(CompiledConfig {
             schema_version: self.schema_version,
             profile: self.profile,

@@ -1,0 +1,28 @@
+schema_version = 1
+profile = "navigation"
+
+# Caps Lock 短按 Esc，长按或与其他键一起按时进入方向键层。
+[[rules]]
+from = 57
+action = { type = "tap_layer", tap = 41, target = 1, timeout_ms = 180 }
+
+# H / J / K / L → 左 / 下 / 上 / 右
+[[rules]]
+layer = 1
+from = 11
+action = { type = "key", to = 80 }
+
+[[rules]]
+layer = 1
+from = 13
+action = { type = "key", to = 81 }
+
+[[rules]]
+layer = 1
+from = 14
+action = { type = "key", to = 82 }
+
+[[rules]]
+layer = 1
+from = 15
+action = { type = "key", to = 79 }
