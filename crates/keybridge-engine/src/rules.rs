@@ -1,6 +1,9 @@
 //! 不可变规则索引。应用标识仅在编译和前台切换时解析，输入线程只读取数字 ID。
 
-use super::{KeyCode, KeyRule, MappingAction, MappingError, Modifiers, validate_action};
+use super::{
+    InputPattern, KeyCode, KeyRule, MappingAction, MappingError, Modifiers, pattern::PrefixIndex,
+    validate_action,
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -43,6 +46,7 @@ impl RuleMatch {
 pub struct Foreground {
     index: Arc<HashMap<String, usize>>,
     current: Arc<AtomicUsize>,
+    generation: Arc<AtomicUsize>,
 }
 
 impl Foreground {
@@ -52,37 +56,41 @@ impl Foreground {
             .copied()
             .unwrap_or(GLOBAL);
         self.current.store(id, Ordering::Release);
+        // 未配置的两个应用都使用编号 0，仍需取消旧窗口的待决输入。
+        self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
-type Slot = (Option<u8>, KeyCode, Modifiers, usize);
+pub(crate) type Slot = (Option<u8>, KeyCode, Modifiers, usize);
 
 #[derive(Default)]
 pub(crate) struct Rules {
     apps: Arc<HashMap<String, usize>>,
+    pub(crate) patterns: HashMap<Slot, PrefixIndex>,
     winners: HashMap<Slot, RuleMatch>,
     pub(crate) needs_modifiers: bool,
 }
 
 impl Rules {
     pub fn compile<'a>(
-        rules: impl IntoIterator<Item = ScopedRule<'a>>,
+        rules: impl IntoIterator<Item = (ScopedRule<'a>, Option<InputPattern>)>,
     ) -> Result<Self, MappingError> {
         let mut result = Self::default();
         let mut seen = HashSet::new();
-
-        for (
-            index,
-            ScopedRule {
+        let mut seen_patterns = HashSet::new();
+        for (index, (scoped, mut pattern)) in rules.into_iter().enumerate() {
+            let ScopedRule {
                 layer,
                 modifiers,
                 rule,
                 priority,
                 apps,
-            },
-        ) in rules.into_iter().enumerate()
-        {
-            validate_action(rule.from, modifiers, rule.action)?;
+            } = scoped;
+            if let Some(pattern) = &mut pattern {
+                pattern.validate(&scoped)?;
+            } else {
+                validate_action(rule.from, modifiers, rule.action)?;
+            }
             if layer == Some(0) {
                 return Err(MappingError::InvalidLayer(0));
             }
@@ -97,14 +105,6 @@ impl Rules {
                 }
             }
             let mut insert = |app| {
-                let slot = (layer, rule.from, modifiers, app);
-                // 已被高优先级覆盖的两条低优先级规则也不能同分。
-                if !seen.insert((slot, priority)) {
-                    return Err(match layer {
-                        Some(id) => MappingError::DuplicateLayerSource(id, rule.from),
-                        None => MappingError::DuplicateSource(rule.from),
-                    });
-                }
                 let candidate = RuleMatch {
                     rule_number: index + 1,
                     modifiers,
@@ -113,6 +113,45 @@ impl Rules {
                     action: rule.action,
                     app,
                 };
+                if let Some(pattern) = &pattern {
+                    if !seen_patterns.insert((
+                        layer,
+                        modifiers,
+                        app,
+                        priority,
+                        pattern.kind,
+                        pattern.keys.clone(),
+                    )) {
+                        return Err(MappingError::DuplicateSource(rule.from));
+                    }
+                    for &first in pattern.starts() {
+                        let slot = (layer, first, modifiers, app);
+                        let action = MappingAction::AwaitPattern(pattern.kind, pattern.timeout_ns);
+                        let start = result.winners.entry(slot).or_insert(RuleMatch {
+                            action,
+                            ..candidate
+                        });
+                        if start.action != action {
+                            return Err(MappingError::AmbiguousPrefix(first));
+                        }
+                        result
+                            .patterns
+                            .entry(slot)
+                            .or_default()
+                            .insert(first, pattern, candidate)?;
+                    }
+                    return Ok(());
+                }
+                let slot = (layer, rule.from, modifiers, app);
+                if result.patterns.contains_key(&slot) {
+                    return Err(MappingError::AmbiguousPrefix(rule.from));
+                }
+                if !seen.insert((slot, priority)) {
+                    return Err(match layer {
+                        Some(id) => MappingError::DuplicateLayerSource(id, rule.from),
+                        None => MappingError::DuplicateSource(rule.from),
+                    });
+                }
                 let winner = result.winners.entry(slot).or_insert(candidate);
                 if priority > winner.priority {
                     *winner = candidate;
@@ -140,7 +179,7 @@ impl Rules {
                 !modifiers.is_empty()
                     || is_modifier(key)
                     || match winner.action {
-                        MappingAction::Shortcut { .. } => true,
+                        MappingAction::Shortcut { .. } | MappingAction::AwaitPattern(..) => true,
                         MappingAction::Key(key)
                         | MappingAction::OnRelease(key)
                         | MappingAction::TapLayer { tap: key, .. } => is_modifier(key),
@@ -198,10 +237,15 @@ impl Rules {
         Ok(())
     }
 
-    pub fn bind(&self, current: Arc<AtomicUsize>) -> Option<Foreground> {
-        (!self.apps.is_empty()).then(|| Foreground {
+    pub fn bind(
+        &self,
+        current: Arc<AtomicUsize>,
+        generation: Arc<AtomicUsize>,
+    ) -> Option<Foreground> {
+        (!self.apps.is_empty() || !self.patterns.is_empty()).then(|| Foreground {
             index: self.apps.clone(),
             current,
+            generation,
         })
     }
 
@@ -213,7 +257,9 @@ impl Rules {
         self.winners.values().any(|winner| {
             matches!(
                 winner.action,
-                MappingAction::TapHold(_) | MappingAction::TapLayer { .. }
+                MappingAction::TapHold(_)
+                    | MappingAction::TapLayer { .. }
+                    | MappingAction::AwaitPattern(..)
             )
         })
     }
@@ -232,7 +278,9 @@ impl Rules {
                     if modifiers.is_empty() {
                         None
                     } else {
-                        self.winners.get(&(layer, key, Modifiers::default(), scope))
+                        self.winners
+                            .get(&(layer, key, Modifiers::default(), scope))
+                            .filter(|r| !matches!(r.action, MappingAction::AwaitPattern(..)))
                     }
                 })
                 .copied()

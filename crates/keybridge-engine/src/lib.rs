@@ -5,8 +5,11 @@
 mod modifiers;
 mod output;
 pub use output::OutputTracker;
+mod pattern;
 mod rules;
 pub use modifiers::{ModifierKeys, Modifiers};
+use pattern::PendingPattern;
+pub use pattern::{InputPattern, PatternKind};
 
 use rules::Rules;
 pub use rules::{Foreground, RuleMatch, ScopedRule};
@@ -43,6 +46,8 @@ pub enum LayerMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MappingAction {
+    /// 编译器产生的首键查找结果，不能用作用户动作。
+    AwaitPattern(PatternKind, u64),
     OnRelease(KeyCode),
     Layer {
         target: u8,
@@ -71,6 +76,8 @@ pub struct KeyRule {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MappingError {
     DuplicateSource(KeyCode),
+    InvalidPattern(KeyCode),
+    AmbiguousPrefix(KeyCode),
     InvalidLayer(u8),
     UnreachableLayer(u8),
     DuplicateLayerSource(u8, KeyCode),
@@ -156,8 +163,12 @@ struct HeldOutput {
 pub struct Engine {
     rules: Arc<Rules>,
     foreground: Arc<AtomicUsize>,
+    generation: Arc<AtomicUsize>,
     active_layers: Vec<ActiveLayer>,
     layer_keys: HashSet<PhysicalKey>,
+    patterns: HashMap<DeviceId, PendingPattern>,
+    consumed: HashSet<PhysicalKey>,
+    chord_owners: HashMap<PhysicalKey, PhysicalKey>,
     release_actions: HashMap<PhysicalKey, KeyCode>,
     active_mappings: HashMap<PhysicalKey, HeldOutput>,
     // 原本应由系统收到的物理修饰键。与被映射的输入和虚拟输出分开记录。
@@ -196,9 +207,19 @@ impl Engine {
     pub fn from_scoped_rules<'a>(
         rules: impl IntoIterator<Item = ScopedRule<'a>>,
     ) -> Result<Self, MappingError> {
+        Self::from_inputs(rules.into_iter().map(|rule| (rule, None)))
+    }
+
+    pub fn from_inputs<'a>(
+        rules: impl IntoIterator<Item = (ScopedRule<'a>, Option<InputPattern>)>,
+    ) -> Result<Self, MappingError> {
         Ok(Self {
+            patterns: HashMap::new(),
+            consumed: HashSet::new(),
+            chord_owners: HashMap::new(),
             rules: Arc::new(Rules::compile(rules)?),
             foreground: Arc::default(),
+            generation: Arc::default(),
             layer_keys: HashSet::new(),
             release_actions: HashMap::new(),
             active_layers: Vec::new(),
@@ -220,7 +241,9 @@ impl Engine {
     /// 只在启动后端时绑定。每次绑定都隔离旧观察器和配置快照。
     pub fn bind_foreground(&mut self) -> Option<Foreground> {
         self.foreground = Arc::default();
-        self.rules.bind(self.foreground.clone())
+        self.generation = Arc::default();
+        self.rules
+            .bind(self.foreground.clone(), self.generation.clone())
     }
 
     pub fn requires_modifiers(&self) -> bool {
@@ -368,6 +391,17 @@ impl Engine {
         }
         let mut result = self.expire_until(event.timestamp_ns)?;
 
+        if !self.rules.patterns.is_empty()
+            && self.advance_pattern(
+                physical_key,
+                event.state,
+                repeat,
+                event.timestamp_ns,
+                &mut result,
+            )?
+        {
+            return Ok(result);
+        }
         // 原本透传的按键保持透传，连发不能触发新层或提前判定长按。
         if repeat && !self.active_mappings.contains_key(&physical_key) {
             if !self.is_control_down(physical_key) {
@@ -390,7 +424,7 @@ impl Engine {
         Ok(result)
     }
 
-    /// Resolves all Tap-Hold entries whose deadline has passed.
+    /// Resolves all pending inputs whose deadline has passed.
     pub fn tick(&mut self, timestamp_ns: u64) -> Result<ProcessResult, EngineStateError> {
         if self.paused {
             return Ok(ProcessResult {
@@ -412,7 +446,11 @@ impl Engine {
             .chain(self.pending_tap_holds.keys())
             .chain(self.layer_keys.iter())
             .chain(self.release_actions.keys())
+            .chain(self.consumed.iter())
             .copied()
+            .chain(self.patterns.iter().flat_map(|(&device, p)| {
+                p.held().iter().map(move |&key| PhysicalKey { device, key })
+            }))
             .collect::<Vec<_>>();
         self.paused = true;
         let forwarded = self.forwarded.clone();
@@ -445,11 +483,12 @@ impl Engine {
         self.rules.requires_timed_actions()
     }
 
-    /// Returns the earliest pending Tap-Hold deadline, if one is active.
+    /// Returns the earliest pending input deadline, if one is active.
     pub fn next_deadline_ns(&self) -> Option<u64> {
         self.pending_tap_holds
             .values()
             .map(|pending| pending.deadline_ns)
+            .chain(self.patterns.values().map(|pending| pending.deadline_ns))
             .min()
     }
 
@@ -461,6 +500,9 @@ impl Engine {
         self.active_layers
             .retain(|entry| entry.source.device != device);
         self.layer_keys.retain(|key| key.device != device);
+        self.patterns.remove(&device);
+        self.chord_owners.retain(|key, _| key.device != device);
+        self.consumed.retain(|key| key.device != device);
         self.release_actions.retain(|key, _| key.device != device);
         self.observed_down
             .retain(|physical_key| physical_key.device != device);
@@ -511,6 +553,9 @@ impl Engine {
         self.active_layers.clear();
         self.layer_keys.clear();
         self.release_actions.clear();
+        self.patterns.clear();
+        self.chord_owners.clear();
+        self.consumed.clear();
         self.active_mappings.clear();
         self.pending_tap_holds.clear();
         self.output_holders.clear();
@@ -640,6 +685,7 @@ impl Engine {
             return Ok(suppress_with(Vec::new()));
         }
 
+        let generation = self.generation.load(Ordering::Acquire);
         let app = self.foreground.load(Ordering::Acquire);
         let modifiers = if self.rules.needs_modifiers {
             self.observed_modifiers(physical_key.device).categories()
@@ -648,17 +694,41 @@ impl Engine {
         };
         let selected = self.lookup(physical_key, modifiers, app);
         self.consume_one_shot(physical_key, app, selected.map(|winner| winner.action));
-        let Some(RuleMatch {
+        let Some(rule) = selected else {
+            return Ok(forward_original());
+        };
+        if let MappingAction::AwaitPattern(kind, timeout_ns) = rule.action {
+            self.patterns.insert(
+                physical_key.device,
+                PendingPattern {
+                    slot: (rule.layer, physical_key.key, rule.modifiers, rule.app),
+                    generation,
+                    kind,
+                    timeout_ns,
+                    keys: vec![physical_key.key],
+                    last_released: false,
+                    deadline_ns: timestamp_ns.saturating_add(timeout_ns),
+                },
+            );
+            return Ok(suppress_with([]));
+        }
+        self.apply_rule(physical_key, timestamp_ns, rule)
+    }
+
+    fn apply_rule(
+        &mut self,
+        physical_key: PhysicalKey,
+        timestamp_ns: u64,
+        rule: RuleMatch,
+    ) -> Result<ProcessResult, EngineStateError> {
+        let RuleMatch {
             action,
             app,
             modifiers,
             ..
-        }) = selected
-        else {
-            return Ok(forward_original());
-        };
-
+        } = rule;
         match action {
+            MappingAction::AwaitPattern(..) => unreachable!("前缀不能作为终结动作"),
             MappingAction::Layer { target, mode } => {
                 self.activate(physical_key, target, mode, app);
                 Ok(suppress_with(Vec::new()))
@@ -753,8 +823,13 @@ impl Engine {
     }
 
     fn expire_until(&mut self, timestamp_ns: u64) -> Result<ProcessResult, EngineStateError> {
-        self.resolve_pending(|_, pending| pending.deadline_ns <= timestamp_ns)
-            .map(suppress_with)
+        let mut outputs = if self.patterns.is_empty() {
+            Vec::new()
+        } else {
+            self.expire_patterns(timestamp_ns)?
+        };
+        outputs.extend(self.resolve_pending(|_, pending| pending.deadline_ns <= timestamp_ns)?);
+        Ok(suppress_with(outputs))
     }
 
     fn resolve_for_other_key(
@@ -885,6 +960,7 @@ fn validate_action(
         return Err(MappingError::InvalidShortcut(source));
     }
     match action {
+        MappingAction::AwaitPattern(..) => Err(MappingError::InvalidPattern(source)),
         MappingAction::Shortcut { key, modifiers }
             if modifiers.is_empty() || matches!(key.0, 0xe0..=0xe7) =>
         {
