@@ -1,0 +1,32 @@
+schema_version = 1
+profile = "patterns"
+
+# J 和 K 在 60 ms 内同时按住，输出 Esc。
+[[rules]]
+chord = [13, 14]
+timeout_ms = 60
+action = { type = "key", to = 41 }
+
+# 点按两次 F6，输出 Primary+Shift+P。
+[[rules]]
+sequence = [63, 63]
+timeout_ms = 400
+action = { type = "shortcut", to = 19, modifiers = ["Primary", "Shift"] }
+
+# F7 输出文字。只在空白测试窗口中试用。
+[[rules]]
+from = 64
+action = { type = "text", text = "你好，KeyBridge！" }
+
+# F8 启动文本编辑器。先核对路径，按需取消下方整段的注释。
+# [commands.editor.macos]
+# program = "/usr/bin/open"
+# args = ["-a", "TextEdit"]
+#
+# [commands.editor.windows]
+# program = 'C:\Windows\System32\notepad.exe'
+# args = []
+#
+# [[rules]]
+# from = 65
+# action = { type = "command", name = "editor" }

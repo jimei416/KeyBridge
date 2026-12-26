@@ -6,9 +6,10 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 
 ### 已实现内容
 
-- 平台无关键盘规则引擎，包含单键映射、组合键输入与输出、跨平台 `Primary`、Tap-Hold、虚拟层、松开触发、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
+- 平台无关键盘规则引擎，包含单键映射、组合键输入与输出、跨平台 `Primary`、多键同时按（Chords）、按键序列、Tap-Hold、虚拟层、松开触发、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
 - macOS 会话级 `CGEventTap` 键盘后端（含显式生命周期状态机、有界退避恢复、RAII Tap/RunLoop/定时器清理、IOKit 睡眠/唤醒通知、`IOHIDManager` 键盘枚举与拔出安全释放、无弹窗权限预检），以及 Windows `WH_KEYBOARD_LL` 与 `SendInput` 键盘后端。
 - App Alias、应用专属规则、显式优先级和基础层离线查询。前台观察器按需启用，macOS 和 Windows 的实际切换效果仍待验收。
+- Unicode 文本片段、按平台配置的外部程序和参数。动作通过有界队列在后台执行，目标应用和输入法兼容性待实测。
 - TOML schema v1 校验、原生文件变化监听、原子快照替换和配置错误回滚。
 - 前台运行的 `keybridge-daemon` 命令行服务，支持 `--diagnose` 环境诊断、结构化健康状态输出（仅在离散状态变更时打印）；配置变化后会重启后端并在启动失败时尝试恢复旧配置。
 
@@ -77,10 +78,48 @@ action = { type = "shortcut", to = 19, modifiers = ["Primary", "Shift"] }
 - 支持 `Primary`、`Ctrl`、`Shift`、`Alt`、`Meta`，区分大小写。`Meta` 对应 Command 或 Windows 键，`Alt` 在 Mac 上对应 Option。`Primary` 在 macOS 展开为 `Meta`，在 Windows 展开为 `Ctrl`。重复项、展开后重复和空的组合输出都会拒绝整份配置。
 - 先按住修饰键，再按主键。左右侧按同一类匹配，顺序不限，输入集合必须完全相同。示例中 `--modifiers Primary,Shift` 查询 F7 返回 `action=forward`。省略输入修饰键的规则可作为同作用域的回退，保留额外按住的修饰键。
 - 组合输入配 `key` 或 `shortcut` 时，暂时释放仅属于输入的物理修饰键。松开主键后，只恢复仍按住的修饰键。长按连发仅重复目标主键。其他同时按住的映射也可能影响系统的修饰状态。
-- 组合键包含一个普通主键。多个普通键同时按下触发的 Chords、按键序列和左右侧限定条件尚未实现。Tap-Hold 生成的虚拟修饰键会影响输出，不参与物理输入匹配。
+- 组合键包含一个普通主键，同时按多个普通键请使用下方的 `chord`。目前不支持限定修饰键左右侧。Tap-Hold 生成的虚拟修饰键会影响输出，不参与物理输入匹配。
 - `--modifiers` 可与 `--app-id` 一起使用。查询 `--explain-key 41 --modifiers Ctrl,Alt,Shift` 会显示 `action=emergency_pause`。离线结果只反映规则判定，不能证明操作系统接收了输出。
 
 通过环境诊断后可运行 `cargo run -p keybridge-daemon -- --config examples/shortcuts.toml`。新组合键路径仍待 macOS 正式签名及 LaunchAgent、Windows 实机验收。建议在测试窗口检查长按、先松修饰键、切换应用、暂停和退出后是否仍有按键被按住。
+
+## 多键同时按、按键序列与扩展动作
+
+[完整示例](examples/patterns.toml) 使用 USB HID 键码。先做离线检查，以下操作不会启动键盘监听、输入文字或执行配置里的程序。
+
+```sh
+cargo run -p keybridge-daemon -- --config examples/patterns.toml --check-config
+cargo run -p keybridge-daemon -- --config examples/patterns.toml --explain-key 13
+cargo run -p keybridge-daemon -- --config examples/patterns.toml --explain-key 63
+```
+
+| 输入 | 示例预期行为 |
+|---|---|
+| J 和 K 在 60 ms 内同时按住 | 按下 Esc，松开任一键时释放 Esc |
+| 按下并松开 F6，再次按下 F6 | 两次按下间隔小于 400 ms 时输出 `Primary+Shift+P`，松开第二次 F6 时释放 |
+| F7 | 输入一次「你好，KeyBridge！」 |
+| F8 | 默认透传。取消示例末段注释后启动 TextEdit 或记事本 |
+
+### 配置多键输入
+
+每条 `[[rules]]` 从 `from`、`chord`、`sequence` 中选一项，可继续使用 `app`、`priority`、`layer`、`modifiers`。离线查询多键首键会显示 `rule=pending`、类型和等待时间。
+
+- `chord = [13, 14]` 接受 2–5 个不同的普通键，顺序不限，须在从首键开始的时间窗内全部按住。默认 `timeout_ms = 60`。命中后忽略成员键的连发。
+- `sequence = [63, 63]` 接受 2–16 个普通键，可重复。先松开前一键，再按下一键。默认 `timeout_ms = 400`，每次按下重新计时。
+- 规则级 `timeout_ms` 范围为 1–5000，到达截止时间即超时。多键列表不含 Caps Lock 或修饰键。配置修饰键时，先按住它们并保持到匹配完成。多键输入和文本、命令动作要求物理修饰键精确匹配，省略代表没有修饰键。
+- 多键动作支持 `key`、`shortcut`、`text`、`command`。同层、同应用作用域、同修饰键下，共用首键的规则须采用相同的多键类型和超时。单键与多键首键重合、短序列是长序列的完整前缀、一个 Chord 是另一个的子集时会拒绝配置。相同多键输入可用不同优先级选出胜者。
+- **首键会有等待时间。** 超时、按错、过早松开 Chord 或待决键开始连发时，按原顺序补发暂存按键。回放使用合成键盘事件，原时间戳、布局和输入法效果可能不同。日常高频字符建议先用短时间窗试手感。
+- 暂停、设备清理、配置替换和已观察到的前台切换会取消待决输入，未完成的按键可能被丢弃。后端合并物理键盘时，不同键盘也可能组成同一输入。
+
+### 输出文本和启动程序
+
+文本和命令动作每次命中只触发一次，长按不重复。它们在后台执行，紧接着按下的实体键可能先到达应用。切换前台应用、暂停或重载配置时，尚未执行的动作可能被取消。
+
+`action = { type = "text", text = "你好" }` 接受 1–1024 个 UTF-16 代码单元，不含 NUL，不改剪贴板。目标应用可能忽略 Unicode 事件，输入法、现有修饰键和焦点变化也可能影响结果。请在空白测试窗口试用，避免把密码、令牌等敏感内容写进配置。
+
+`action = { type = "command", name = "editor" }` 引用 `[commands.editor.macos]` 或 `[commands.editor.windows]` 中的绝对路径 `program` 和可选字符串数组 `args`。Windows 使用盘符绝对路径及 `.exe`。仅配置一端时另一端跳过这条规则。本机缺少所引用的程序时拒绝加载，热重载保留旧配置。
+
+**只加载可信配置。** 配置文件可授权启动程序，热重载时同样生效。KeyBridge 直接传递参数，不拼接 shell 命令。程序按服务用户权限执行，显式配置脚本解释器仍能执行脚本。队列满或输出失败时不会自动重试，已经启动的应用在 KeyBridge 退出后可以继续运行。
 
 ## 按应用映射同一个键
 
@@ -103,11 +142,11 @@ Windows 上把最后一个参数换成 `chrome.exe`。省略 `--app-id` 只查�
 Chrome 同时属于 `browser` 和 `chrome`，第 4 条规则的 `priority = 10` 高于第 2 条的默认值 0。查询结果中的 `rule=4` 表示第 4 个 `[[rules]]`，`KeyCode(78)` 表示 Page Down。若没有匹配项，结果为 `action=forward`。
 
 - 在 `[apps.别名]` 中填写 `macos` 的 Bundle ID 列表和 `windows` 的可执行文件名列表。至少填写一端。标识忽略大小写，按完整值匹配，不支持路径和通配符。规则的 `app` 填写已定义的别名，省略表示全局。
-- 从最近激活的虚拟层向基础层回退。每层内先选应用专属规则，再选全局规则。同一作用域内先匹配完整修饰键集合，再回退到未指定修饰键的规则。相同输入下优先级数值较大者生效。若任一平台存在同层、同键、同修饰键集合、同作用域且同优先级的重叠，整份配置会被拒绝。
+- 从最近激活的虚拟层向基础层回退。每层内先选应用专属规则，再选全局规则。同一作用域内先匹配完整修饰键集合，再回退到未指定修饰键的单键规则。多键输入和文本、命令动作不参与这种回退。相同完整输入下优先级数值较大者生效。若任一平台存在同层、同输入、同修饰键集合、同作用域且同优先级的重叠，整份配置会被拒绝。
 - 按住期间切换应用，连发和松开沿用首次按下时的决定。由应用专属规则激活的层只对当时的应用标识可见。全局切层规则仍跨应用生效。
 - macOS 的 `--caps-lock-via-f18` 会修改键盘级映射。即使只有某个应用使用 Caps Lock，其他应用收到的未命中事件也可能是 F18。应用示例不需要该选项。
 
-确认环境权限后可运行 `cargo run -p keybridge-daemon -- --config examples/apps.toml`。使用 `--diagnose` 时，`foreground_initial=identified` 仅表示读到了初始前台标识，`not_requested` 表示此平台没有应用规则。识别失败时只匹配全局规则。系统前台通知存在延迟，快速切换窗口时的首键仍待实测。
+确认环境权限后可运行 `cargo run -p keybridge-daemon -- --config examples/apps.toml`。使用 `--diagnose` 时，`foreground_initial=identified` 仅表示读到了初始前台标识，`not_requested` 表示当前配置不需要前台通知。应用规则、多键输入、文本及命令动作均可启用前台观察。识别失败时只匹配全局规则。系统前台通知存在延迟，快速切换窗口时的首键仍待实测。
 
 ## 进阶键盘示例
 
