@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
+
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
@@ -65,6 +67,29 @@ impl BackendHealthSnapshot {
             Some(counters) => format!("{base} {counters}"),
             None => base,
         }
+    }
+}
+
+struct Service {
+    backend: RunningBackend,
+    worker: Option<actions::Worker>,
+}
+
+impl Service {
+    fn start(config: &keybridge_config::CompiledConfig, bridge: bool) -> Result<Self, String> {
+        let mut engine = config.new_engine();
+        let worker = actions::Worker::start(&mut engine, config)?;
+        let backend = start_backend(engine, bridge)?;
+        Ok(Self { backend, worker })
+    }
+
+    fn stop(self) -> Result<(), String> {
+        // 先注销捕获并丢弃发送端，再等待动作线程退出。不等待用户启动的应用退出。
+        let result = self.backend.stop();
+        if let Some(worker) = self.worker {
+            worker.join()?;
+        }
+        result
     }
 }
 
@@ -246,21 +271,28 @@ fn run() -> Result<(), String> {
         watcher_healthy: true,
         last_reload_error: None,
     };
-    let launch = |engine| start_backend(engine, options.caps_lock_via_f18);
-    let mut backend = launch(active_config.new_engine())?;
+    let launch = |config: &keybridge_config::CompiledConfig| {
+        Service::start(config, options.caps_lock_via_f18)
+    };
+    let mut service = launch(&active_config)?;
     println!(
         "KeyBridge keyboard backend active, schema {}, profile {}, config {}",
         active_config.schema_version,
         active_config.profile,
         config_path.display()
     );
-    let initial_health = backend.health_snapshot(&config_health);
+    let initial_health = service.backend.health_snapshot(&config_health);
     println!("{}", initial_health.format_line());
     let mut last_health_key = initial_health.key;
 
     while !STOP_REQUESTED.load(Ordering::Acquire) {
-        if backend.is_finished() {
-            let detail = match backend.stop() {
+        if service.backend.is_finished()
+            || service
+                .worker
+                .as_ref()
+                .is_some_and(actions::Worker::finished)
+        {
+            let detail = match service.stop() {
                 Ok(()) => "thread exited cleanly".to_owned(),
                 Err(error) => error,
             };
@@ -269,19 +301,19 @@ fn run() -> Result<(), String> {
         let timeout = Duration::from_millis(250);
         #[cfg(target_os = "macos")]
         let timeout = {
-            let RunningBackend::Mac(thread) = &backend;
+            let RunningBackend::Mac(thread) = &service.backend;
             thread.wait_for_workspace(timeout)
         };
         match watcher.recv_status_timeout(timeout) {
             Ok(WatchStatus::Reloaded { profile }) => {
                 let replacement = store.snapshot();
                 let previous = Arc::clone(&active_config);
-                if let Err(error) = backend.stop() {
+                if let Err(error) = service.stop() {
                     eprintln!("previous keyboard backend stopped with an error: {error}");
                 }
-                match launch(replacement.new_engine()) {
+                match launch(&replacement) {
                     Ok(restarted) => {
-                        backend = restarted;
+                        service = restarted;
                         active_config = replacement;
                         config_health.schema_version = active_config.schema_version;
                         config_health.profile = profile.clone();
@@ -292,9 +324,9 @@ fn run() -> Result<(), String> {
                     Err(error) => {
                         eprintln!("new configuration backend failed: {error}");
                         config_health.last_reload_error = Some(error);
-                        match launch(previous.new_engine()) {
+                        match launch(&previous) {
                             Ok(recovered) => {
-                                backend = recovered;
+                                service = recovered;
                                 active_config = previous;
                                 config_health.schema_version = active_config.schema_version;
                                 config_health.profile = active_config.profile.clone();
@@ -326,18 +358,18 @@ fn run() -> Result<(), String> {
 
         #[cfg(target_os = "macos")]
         {
-            let RunningBackend::Mac(thread) = &mut backend;
+            let RunningBackend::Mac(thread) = &mut service.backend;
             thread.sync_caps_lock()?;
         }
-        let current_health = backend.health_snapshot(&config_health);
+        let current_health = service.backend.health_snapshot(&config_health);
         if current_health.key != last_health_key {
             println!("{}", current_health.format_line());
             last_health_key = current_health.key;
         }
     }
 
-    let final_health = backend.health_snapshot(&config_health);
-    backend.stop()?;
+    let final_health = service.backend.health_snapshot(&config_health);
+    service.stop()?;
     println!("{}", final_health.format_line());
     println!("KeyBridge stopped");
     Ok(())

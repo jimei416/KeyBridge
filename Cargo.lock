@@ -190,6 +190,7 @@ dependencies = [
  "keybridge-config",
  "keybridge-engine",
  "keybridge-macos",
+ "keybridge-model",
  "keybridge-windows",
 ]
 

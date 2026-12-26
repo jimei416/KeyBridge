@@ -16,5 +16,8 @@ keybridge-macos = { path = "../keybridge-macos" }
 [target.'cfg(target_os = "windows")'.dependencies]
 keybridge-windows = { path = "../keybridge-windows" }
 
+[dev-dependencies]
+keybridge-model = { path = "../keybridge-model" }
+
 [lints]
 workspace = true
