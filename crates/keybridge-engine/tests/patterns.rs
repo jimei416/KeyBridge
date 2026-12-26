@@ -174,3 +174,17 @@ fn modifier_interrupts_before_escape_and_emergency_wins() {
     assert_eq!(key(&mut e, 41, Down, 6).original, Forward);
     assert!(e.is_paused());
 }
+
+#[test]
+fn unknown_press_interrupts_a_sequence_without_becoming_a_member() {
+    let mut e = engine(Sequence, &[4, 5]);
+    key(&mut e, 4, Down, 0);
+    key(&mut e, 4, Up, 1);
+    let r = e.interrupt_pattern(DeviceId(0)).unwrap();
+    assert_eq!(r.original, Forward);
+    assert_eq!(r.outputs, [out(4, Down), out(4, Up)]);
+    assert_eq!(e.next_deadline_ns(), None);
+    let r = key(&mut e, 5, Down, 2);
+    assert_eq!(r.original, Forward);
+    assert!(r.outputs.is_empty());
+}

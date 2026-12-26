@@ -133,6 +133,27 @@ impl PendingPattern {
 }
 
 impl Engine {
+    /// 平台收到未归一化的按键时打断前缀，不能将未知键当成序列中的空白。
+    pub fn interrupt_pattern(
+        &mut self,
+        device: DeviceId,
+    ) -> Result<ProcessResult, EngineStateError> {
+        let mut result = forward_original();
+        if let Some(pending) = self.patterns.remove(&device) {
+            if pending.generation == self.generation.load(Ordering::Acquire) {
+                result.outputs = self.replay(device, pending)?;
+            } else {
+                self.consumed.extend(
+                    pending
+                        .held()
+                        .iter()
+                        .map(|&key| PhysicalKey { device, key }),
+                );
+            }
+        }
+        Ok(result)
+    }
+
     fn replay(
         &mut self,
         device: DeviceId,
@@ -165,18 +186,7 @@ impl Engine {
         expired.sort_unstable();
         let mut outputs = Vec::new();
         for (_, device) in expired {
-            let pending = self.patterns.remove(&device).unwrap();
-            if pending.generation == self.generation.load(Ordering::Acquire) {
-                outputs.extend(self.replay(device, pending)?);
-            } else {
-                // 不将旧应用暂存的按键补发到另一个应用。
-                self.consumed.extend(
-                    pending
-                        .held()
-                        .iter()
-                        .map(|&key| PhysicalKey { device, key }),
-                );
-            }
+            outputs.extend(self.interrupt_pattern(device)?.outputs);
         }
         Ok(outputs)
     }

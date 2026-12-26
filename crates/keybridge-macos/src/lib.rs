@@ -635,7 +635,7 @@ mod platform {
     }
 
     impl MacKeyboardThread {
-        /// 仅在启用应用规则时用主 RunLoop 等待，返回服务仍需等待的时间。
+        /// 仅在需要前台通知时用主 RunLoop 等待，返回服务仍需等待的时间。
         pub fn wait_for_workspace(&self, timeout: Duration) -> Duration {
             if let Some(observer) = &self.observer {
                 observer.wait(timeout);
@@ -1138,32 +1138,25 @@ mod platform {
                     return CallbackResult::Keep;
                 }
 
-                let Some(keycode) = u16::try_from(
+                let keycode = u16::try_from(
                     event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE),
                 )
                 .ok()
-                .and_then(|raw| input_key(raw, context.bridge)) else {
-                    return CallbackResult::Keep;
-                };
-
-                let state = match event_type {
-                    CGEventType::KeyDown => PressState::Down,
-                    CGEventType::KeyUp => PressState::Up,
-                    CGEventType::FlagsChanged => {
-                        let Some(state) = modifier_transition(keycode, event.get_flags()) else {
+                .and_then(|raw| input_key(raw, context.bridge));
+                let transition = match event_type {
+                    CGEventType::KeyDown => keycode.map(|key| (key, PressState::Down)),
+                    CGEventType::KeyUp => {
+                        let Some(key) = keycode else {
                             return CallbackResult::Keep;
                         };
-                        state
+                        Some((key, PressState::Up))
                     }
+                    CGEventType::FlagsChanged => keycode.and_then(|key| {
+                        modifier_transition(key, event.get_flags()).map(|state| (key, state))
+                    }),
                     _ => return CallbackResult::Keep,
                 };
                 let timestamp_ns = context.now_ns();
-                let input = InputEvent {
-                    device,
-                    input: InputCode::Key(keycode),
-                    state,
-                    timestamp_ns,
-                };
                 let Ok(mut engine_state) = context.engine.try_borrow_mut() else {
                     context.push_event(PendingEvent::Fatal {
                         reason: FailureReason::EngineError,
@@ -1175,8 +1168,7 @@ mod platform {
                     | CGEventFlags::CGEventFlagShift;
                 // 订阅了 FlagsChanged 时由引擎优先处理实体逃生键并重放被映射的修饰键。
                 let processed = if !track
-                    && keycode == KeyCode(0x29)
-                    && state == PressState::Down
+                    && transition == Some((KeyCode(0x29), PressState::Down))
                     && !engine_state.is_paused()
                     && event.get_flags().contains(escape_flags)
                 {
@@ -1185,8 +1177,15 @@ mod platform {
                         original: OriginalDisposition::Forward,
                         outputs: engine_state.pause().outputs,
                     })
+                } else if let Some((key, state)) = transition {
+                    engine_state.process(InputEvent {
+                        device,
+                        input: InputCode::Key(key),
+                        state,
+                        timestamp_ns,
+                    })
                 } else {
-                    engine_state.process(input)
+                    engine_state.interrupt_pattern(device)
                 };
                 let result = match processed {
                     Ok(result) => result,
@@ -1232,13 +1231,16 @@ mod platform {
                         post_key_event(&context.source, proxy, output, flags, false)
                     },
                 );
-                output_tracker.observe_input(
-                    keycode,
-                    state,
-                    disposition,
-                    engine_state.physical_modifiers(),
-                );
-                if track
+                if let Some((keycode, state)) = transition {
+                    output_tracker.observe_input(
+                        keycode,
+                        state,
+                        disposition,
+                        engine_state.physical_modifiers(),
+                    );
+                }
+                if transition.is_some()
+                    && track
                     && output_ok
                     && disposition == OriginalDisposition::Forward
                     && !emergency_paused

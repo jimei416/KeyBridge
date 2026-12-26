@@ -293,29 +293,32 @@ mod platform {
             WM_KEYUP | WM_SYSKEYUP => PressState::Up,
             _ => return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) },
         };
-        let Some(key) =
-            super::scan_code_to_hid(data.scanCode as u16, data.flags & LLKHF_EXTENDED != 0)
-        else {
+        let key = super::scan_code_to_hid(data.scanCode as u16, data.flags & LLKHF_EXTENDED != 0);
+        if key.is_none() && state == PressState::Up {
             return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
-        };
+        }
 
         HOOK_STATE.with(|cell| {
             let mut state_ref = cell.borrow_mut();
             let Some(hook_state) = state_ref.as_mut() else {
                 return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
             };
-            let event = InputEvent {
-                device: hook_state.device,
-                input: InputCode::Key(key),
-                state,
-                timestamp_ns: hook_state
-                    .origin
-                    .elapsed()
-                    .as_nanos()
-                    .try_into()
-                    .unwrap_or(u64::MAX),
+            let processed = if let Some(key) = key {
+                hook_state.engine.process(InputEvent {
+                    device: hook_state.device,
+                    input: InputCode::Key(key),
+                    state,
+                    timestamp_ns: hook_state
+                        .origin
+                        .elapsed()
+                        .as_nanos()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                })
+            } else {
+                hook_state.engine.interrupt_pattern(hook_state.device)
             };
-            let result = match hook_state.engine.process(event) {
+            let result = match processed {
                 Ok(result) => result,
                 Err(_) => {
                     release_engine_outputs(&mut hook_state.engine, &mut hook_state.output_tracker);
@@ -336,12 +339,14 @@ mod platform {
                 return callback_result(disposition, code, wparam, lparam);
             }
 
-            hook_state.output_tracker.observe_input(
-                key,
-                state,
-                disposition,
-                hook_state.engine.physical_modifiers(),
-            );
+            if let Some(key) = key {
+                hook_state.output_tracker.observe_input(
+                    key,
+                    state,
+                    disposition,
+                    hook_state.engine.physical_modifiers(),
+                );
+            }
             if !update_tap_hold_timer(hook_state) {
                 release_engine_outputs(&mut hook_state.engine, &mut hook_state.output_tracker);
                 stop_timer(hook_state);
