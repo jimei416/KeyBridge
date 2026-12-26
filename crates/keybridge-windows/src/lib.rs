@@ -44,8 +44,8 @@ mod platform {
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-                KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
-                VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+                KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, SendInput, VK_LCONTROL,
+                VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
             },
             WindowsAndMessaging::{
                 CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, KillTimer,
@@ -444,6 +444,61 @@ mod platform {
         });
     }
 
+    fn unicode_input(unit: u16, up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0,
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: INJECTED_EVENT_TAG,
+                },
+            },
+        }
+    }
+
+    /// Unicode 输入独立于扫描码路径。一次提交整段，部分成功时仅补齐未配对的松开。
+    pub fn post_text(text: &str, current: impl Fn() -> bool) -> bool {
+        let inputs: Vec<_> = text
+            .encode_utf16()
+            .flat_map(|unit| [unicode_input(unit, false), unicode_input(unit, true)])
+            .collect();
+        if inputs.is_empty() || !current() {
+            return false;
+        }
+        // SAFETY: 输入缓冲区在同步调用结束前一直存活，配置限制为 1024 个 UTF-16 单元。
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        } as usize;
+        if sent % 2 == 1 && sent < inputs.len() {
+            unsafe { SendInput(1, &inputs[sent], size_of::<INPUT>() as i32) };
+        }
+        sent == inputs.len()
+    }
+
+    #[test]
+    fn unicode_inputs_use_packet_flags_and_preserve_surrogate_units() {
+        for unit in "汉🌲".encode_utf16() {
+            for up in [false, true] {
+                let input = unicode_input(unit, up);
+                assert_eq!(input.r#type, INPUT_KEYBOARD);
+                let ki = unsafe { input.Anonymous.ki };
+                assert_eq!(ki.wVk, 0);
+                assert_eq!(ki.wScan, unit);
+                assert_eq!(ki.dwFlags & KEYEVENTF_UNICODE, KEYEVENTF_UNICODE);
+                assert_eq!(ki.dwFlags & KEYEVENTF_KEYUP != 0, up);
+                assert_eq!(ki.dwExtraInfo, INJECTED_EVENT_TAG);
+            }
+        }
+        assert!(!post_text("取消", || false));
+    }
+
     fn keyboard_input(OutputKeyEvent { key, state }: OutputKeyEvent) -> Option<INPUT> {
         let (scan_code, extended) = super::hid_to_scan_code(key)?;
         let mut flags = KEYEVENTF_SCANCODE;
@@ -469,7 +524,7 @@ mod platform {
 }
 
 #[cfg(target_os = "windows")]
-pub use platform::{WindowsKeyboardBackend, WindowsKeyboardThread};
+pub use platform::{WindowsKeyboardBackend, WindowsKeyboardThread, post_text};
 
 #[cfg(not(target_os = "windows"))]
 pub struct WindowsKeyboardBackend;

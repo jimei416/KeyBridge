@@ -1516,6 +1516,39 @@ mod platform {
         }
     }
 
+    fn text_pair(source: &CGEventSource, ch: char) -> Result<[CGEvent; 2], ()> {
+        let mut buffer = [0; 2];
+        let units = ch.encode_utf16(&mut buffer);
+        let create = |down| {
+            let event = CGEvent::new_keyboard_event(source.clone(), 0, down)?;
+            event.set_flags(CGEventFlags::empty());
+            event.set_string_from_utf16_unchecked(units);
+            event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, INJECTED_EVENT_TAG);
+            Ok::<_, ()>(event)
+        };
+        Ok([create(true)?, create(false)?])
+    }
+
+    /// 仅供动作线程调用。先构造完整按下/松开对，取消时不拆分代理对或按键对。
+    /// CGEventPost 无接收回执，返回 true 仅表示已提交。
+    pub fn post_text(text: &str, current: impl Fn() -> bool) -> bool {
+        let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
+            return false;
+        };
+        for ch in text.chars() {
+            let Ok(pair) = text_pair(&source, ch) else {
+                return false;
+            };
+            if !current() {
+                return false;
+            }
+            for event in pair {
+                event.post(CGEventTapLocation::Session);
+            }
+        }
+        true
+    }
+
     fn post_key_event(
         source: &CGEventSource,
         proxy: core_graphics::event::CGEventTapProxy,
@@ -1547,6 +1580,24 @@ mod platform {
     #[cfg(test)]
     mod macos_tests {
         use super::*;
+
+        #[test]
+        fn unicode_events_are_paired_marked_and_cancellable_before_post() {
+            let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+            for ch in ['汉', '🌲'] {
+                let [down, up] = text_pair(&source, ch).unwrap();
+                assert!(matches!(down.get_type(), CGEventType::KeyDown));
+                assert!(matches!(up.get_type(), CGEventType::KeyUp));
+                for event in [down, up] {
+                    assert_eq!(
+                        event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
+                        INJECTED_EVENT_TAG
+                    );
+                    assert_eq!(event.get_flags(), CGEventFlags::empty());
+                }
+            }
+            assert!(!post_text("取消", || false));
+        }
 
         #[test]
         fn flags_distinguish_sides_and_preserve_unrelated_bits() {
@@ -1651,7 +1702,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 pub use platform::{
-    MacKeyboardBackend, MacKeyboardThread, diagnose_macos_environment, probe_permissions,
+    MacKeyboardBackend, MacKeyboardThread, diagnose_macos_environment, post_text, probe_permissions,
 };
 
 #[cfg(not(target_os = "macos"))]
