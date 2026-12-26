@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
+pub use actions::{CommandTargets, OutputAction, Program};
+
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -32,6 +35,7 @@ pub struct CompiledConfig {
     pub schema_version: u32,
     pub profile: String,
     pub engine: Engine,
+    pub outputs: Arc<BTreeMap<usize, OutputAction>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -392,6 +396,8 @@ pub struct ConfigDocument {
     #[serde(default)]
     pub apps: BTreeMap<String, AppAlias>,
     #[serde(default)]
+    pub commands: BTreeMap<String, CommandTargets>,
+    #[serde(default)]
     pub rules: Vec<RuleDocument>,
 }
 
@@ -454,6 +460,12 @@ pub struct RuleDocument {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionDocument {
+    Text {
+        text: String,
+    },
+    Command {
+        name: String,
+    },
     OnRelease {
         to: u16,
     },
@@ -592,7 +604,18 @@ impl Platform {
 
 impl ConfigDocument {
     pub fn parse(toml_source: &str) -> Result<Self, ConfigError> {
-        toml::from_str(toml_source).map_err(|error| ConfigError::Parse(error.to_string()))
+        toml::from_str(toml_source).map_err(|error| {
+            // toml 的 Display 会包含原始配置行，不能直接进入守护进程日志。
+            let location = error
+                .span()
+                .map(|range| {
+                    let prefix = &toml_source.as_bytes()[..range.start];
+                    let line = 1 + prefix.iter().filter(|&&byte| byte == b'\n').count();
+                    format!(" at line {line}")
+                })
+                .unwrap_or_default();
+            ConfigError::Parse(format!("invalid syntax or field{location}"))
+        })
     }
 
     pub fn compile(self) -> Result<CompiledConfig, ConfigError> {
@@ -605,6 +628,7 @@ impl ConfigDocument {
         for (name, alias) in &self.apps {
             alias.validate(name)?;
         }
+        let outputs = Arc::new(self.outputs()?);
         // 两端共同校验，包括仅在另一平台展开后出现的冲突。
         let macos = self.build(Platform::MacOs)?;
         let windows = self.build(Platform::Windows)?;
@@ -614,6 +638,7 @@ impl ConfigDocument {
         };
         Ok(CompiledConfig {
             schema_version: self.schema_version,
+            outputs,
             profile: self.profile,
             engine,
         })
@@ -635,6 +660,16 @@ impl ConfigDocument {
                 Platform::MacOs => alias.macos.as_slice(),
                 Platform::Windows => alias.windows.as_slice(),
             });
+            let apps = if let ActionDocument::Command { name } = &rule.action {
+                let targets = &self.commands[name];
+                if targets.target(platform).is_none() {
+                    Some([].as_slice())
+                } else {
+                    apps
+                }
+            } else {
+                apps
+            };
             // 空作用域仍保留规则序号。仅在有匹配应用的平台展开 Primary，
             // 避免 macOS 专属的 Ctrl → Primary 在 Windows 被误判为恒等映射。
             let resolver = match (platform, apps) {
@@ -645,7 +680,19 @@ impl ConfigDocument {
             let field = format!("rule {}", index + 1);
             let modifiers = resolver.resolve(&rule.modifiers, &field)?;
             let (from, pattern) = rule.input(&field)?;
+            if matches!(
+                rule.action,
+                ActionDocument::Text { .. } | ActionDocument::Command { .. }
+            ) && (matches!(from.0, 0xe0..=0xe7)
+                || Engine::is_emergency_shortcut(from, modifiers))
+            {
+                return Err(ConfigError::Engine(format!(
+                    "{field}: invalid extended action input"
+                )));
+            }
             let action = match rule.action {
+                ActionDocument::Text { .. } => MappingAction::Text,
+                ActionDocument::Command { .. } => MappingAction::Command,
                 ActionDocument::Shortcut { to, ref modifiers } => MappingAction::Shortcut {
                     key: valid_key_code("to", to)?,
                     modifiers: resolver.resolve(modifiers, &format!("{field} action"))?,
