@@ -32,7 +32,7 @@ impl InputPattern {
             return Err(invalid);
         }
         match rule.rule.action {
-            MappingAction::Key(_) => (),
+            MappingAction::Key(_) | MappingAction::Text | MappingAction::Command => (),
             MappingAction::Shortcut { key, modifiers }
                 if !modifiers.is_empty() && !matches!(key.0, 0xe0..=0xe7) => {}
             _ => return Err(invalid),
@@ -247,7 +247,8 @@ impl Engine {
                             self.consumed.insert(member);
                         }
                     }
-                    let output = self.apply_rule(source, now, rule)?;
+                    let output = self.apply_rule(source, now, rule, pending.generation)?;
+                    result.action = output.action;
                     result.outputs.extend(output.outputs);
                 } else {
                     if !chord {

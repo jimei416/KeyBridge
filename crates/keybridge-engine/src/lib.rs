@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
+pub use actions::{ActionTrigger, QueuedAction};
 mod modifiers;
 mod output;
 pub use output::OutputTracker;
@@ -48,6 +50,8 @@ pub enum LayerMode {
 pub enum MappingAction {
     /// 编译器产生的首键查找结果，不能用作用户动作。
     AwaitPattern(PatternKind, u64),
+    Text,
+    Command,
     OnRelease(KeyCode),
     Layer {
         target: u8,
@@ -106,6 +110,7 @@ pub enum OriginalDisposition {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessResult {
+    pub action: Option<ActionTrigger>,
     pub original: OriginalDisposition,
     pub outputs: Vec<OutputKeyEvent>,
 }
@@ -161,6 +166,7 @@ struct HeldOutput {
 /// is released.
 #[derive(Clone)]
 pub struct Engine {
+    actions: Option<actions::Sender>,
     rules: Arc<Rules>,
     foreground: Arc<AtomicUsize>,
     generation: Arc<AtomicUsize>,
@@ -214,6 +220,7 @@ impl Engine {
         rules: impl IntoIterator<Item = (ScopedRule<'a>, Option<InputPattern>)>,
     ) -> Result<Self, MappingError> {
         Ok(Self {
+            actions: None,
             patterns: HashMap::new(),
             consumed: HashSet::new(),
             chord_owners: HashMap::new(),
@@ -385,13 +392,14 @@ impl Engine {
                 outputs.extend(replayed.outputs);
             }
             return Ok(ProcessResult {
+                action: None,
                 original: OriginalDisposition::Forward,
                 outputs,
             });
         }
         let mut result = self.expire_until(event.timestamp_ns)?;
 
-        if !self.rules.patterns.is_empty()
+        if (!self.rules.patterns.is_empty() || !self.consumed.is_empty())
             && self.advance_pattern(
                 physical_key,
                 event.state,
@@ -419,6 +427,7 @@ impl Engine {
             PressState::Down => self.process_key_down(physical_key, event.timestamp_ns)?,
             PressState::Up => self.process_key_up(physical_key)?,
         };
+        result.action = current.action;
         result.original = current.original;
         result.outputs.extend(current.outputs);
         Ok(result)
@@ -428,6 +437,7 @@ impl Engine {
     pub fn tick(&mut self, timestamp_ns: u64) -> Result<ProcessResult, EngineStateError> {
         if self.paused {
             return Ok(ProcessResult {
+                action: None,
                 original: OriginalDisposition::Forward,
                 outputs: Vec::new(),
             });
@@ -497,6 +507,7 @@ impl Engine {
     /// Pending Tap-Hold entries are discarded without emitting their tap action
     /// because device removal cannot be treated as an intentional short press.
     pub fn release_device(&mut self, device: DeviceId) -> ReleaseResult {
+        self.cancel_actions();
         self.active_layers
             .retain(|entry| entry.source.device != device);
         self.layer_keys.retain(|key| key.device != device);
@@ -533,6 +544,7 @@ impl Engine {
 
     /// Releases all currently held mapped outputs and clears device state.
     pub fn release_all(&mut self) -> ReleaseResult {
+        self.cancel_actions();
         let mut outputs: Vec<_> = self
             .output_holders
             .keys()
@@ -565,7 +577,8 @@ impl Engine {
     }
 
     fn is_control_down(&self, key: PhysicalKey) -> bool {
-        self.layer_keys.contains(&key)
+        self.consumed.contains(&key)
+            || self.layer_keys.contains(&key)
             || self.release_actions.contains_key(&key)
             || self.pending_tap_holds.contains_key(&key)
     }
@@ -712,7 +725,7 @@ impl Engine {
             );
             return Ok(suppress_with([]));
         }
-        self.apply_rule(physical_key, timestamp_ns, rule)
+        self.apply_rule(physical_key, timestamp_ns, rule, generation)
     }
 
     fn apply_rule(
@@ -720,6 +733,7 @@ impl Engine {
         physical_key: PhysicalKey,
         timestamp_ns: u64,
         rule: RuleMatch,
+        generation: usize,
     ) -> Result<ProcessResult, EngineStateError> {
         let RuleMatch {
             action,
@@ -728,6 +742,15 @@ impl Engine {
             ..
         } = rule;
         match action {
+            MappingAction::Text | MappingAction::Command => {
+                self.consumed.insert(physical_key);
+                let mut result = suppress_with([]);
+                result.action = Some(ActionTrigger {
+                    rule_number: rule.rule_number,
+                    generation,
+                });
+                Ok(result)
+            }
             MappingAction::AwaitPattern(..) => unreachable!("前缀不能作为终结动作"),
             MappingAction::Layer { target, mode } => {
                 self.activate(physical_key, target, mode, app);
@@ -984,6 +1007,7 @@ fn validate_action(
 
 fn forward_original() -> ProcessResult {
     ProcessResult {
+        action: None,
         original: OriginalDisposition::Forward,
         outputs: Vec::new(),
     }
@@ -991,6 +1015,7 @@ fn forward_original() -> ProcessResult {
 
 fn suppress_with(outputs: impl IntoIterator<Item = OutputKeyEvent>) -> ProcessResult {
     ProcessResult {
+        action: None,
         original: OriginalDisposition::Suppress,
         outputs: outputs.into_iter().collect(),
     }

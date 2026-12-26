@@ -1181,6 +1181,7 @@ mod platform {
                     && event.get_flags().contains(escape_flags)
                 {
                     Ok(keybridge_engine::ProcessResult {
+                        action: None,
                         original: OriginalDisposition::Forward,
                         outputs: engine_state.pause().outputs,
                     })
@@ -1255,6 +1256,9 @@ mod platform {
                         reason: FailureReason::OutputInjectionFailed,
                     });
                     return callback_result(disposition);
+                }
+                if let Some(action) = result.action {
+                    engine_state.dispatch_action(action);
                 }
                 drop(engine_state);
 

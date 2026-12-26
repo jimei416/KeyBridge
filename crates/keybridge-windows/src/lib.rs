@@ -348,6 +348,9 @@ mod platform {
                 unsafe { PostQuitMessage(0) };
                 return callback_result(disposition, code, wparam, lparam);
             }
+            if let Some(action) = result.action {
+                hook_state.engine.dispatch_action(action);
+            }
             callback_result(disposition, code, wparam, lparam)
         })
     }

@@ -69,6 +69,7 @@ pub(crate) struct Rules {
     pub(crate) patterns: HashMap<Slot, PrefixIndex>,
     winners: HashMap<Slot, RuleMatch>,
     pub(crate) needs_modifiers: bool,
+    needs_focus: bool,
 }
 
 impl Rules {
@@ -158,6 +159,11 @@ impl Rules {
                 }
                 Ok(())
             };
+            if matches!(rule.action, MappingAction::Text | MappingAction::Command)
+                && apps != Some(&[])
+            {
+                result.needs_focus = true;
+            }
             if let Some(names) = apps {
                 for name in names {
                     let next = result.apps.len() + 1;
@@ -179,7 +185,10 @@ impl Rules {
                 !modifiers.is_empty()
                     || is_modifier(key)
                     || match winner.action {
-                        MappingAction::Shortcut { .. } | MappingAction::AwaitPattern(..) => true,
+                        MappingAction::Shortcut { .. }
+                        | MappingAction::AwaitPattern(..)
+                        | MappingAction::Text
+                        | MappingAction::Command => true,
                         MappingAction::Key(key)
                         | MappingAction::OnRelease(key)
                         | MappingAction::TapLayer { tap: key, .. } => is_modifier(key),
@@ -242,10 +251,12 @@ impl Rules {
         current: Arc<AtomicUsize>,
         generation: Arc<AtomicUsize>,
     ) -> Option<Foreground> {
-        (!self.apps.is_empty() || !self.patterns.is_empty()).then(|| Foreground {
-            index: self.apps.clone(),
-            current,
-            generation,
+        (!self.apps.is_empty() || !self.patterns.is_empty() || self.needs_focus).then(|| {
+            Foreground {
+                index: self.apps.clone(),
+                current,
+                generation,
+            }
         })
     }
 
@@ -280,7 +291,14 @@ impl Rules {
                     } else {
                         self.winners
                             .get(&(layer, key, Modifiers::default(), scope))
-                            .filter(|r| !matches!(r.action, MappingAction::AwaitPattern(..)))
+                            .filter(|r| {
+                                !matches!(
+                                    r.action,
+                                    MappingAction::AwaitPattern(..)
+                                        | MappingAction::Text
+                                        | MappingAction::Command
+                                )
+                            })
                     }
                 })
                 .copied()

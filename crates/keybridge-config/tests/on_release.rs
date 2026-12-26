@@ -65,6 +65,7 @@ fn cancellation_never_fires_release() {
     assert_eq!(
         event(&mut e, 4, Up),
         ProcessResult {
+            action: None,
             original: Suppress,
             outputs: vec![]
         }
