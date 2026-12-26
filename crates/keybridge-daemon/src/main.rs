@@ -211,6 +211,9 @@ fn run() -> Result<(), String> {
                 rule.modifiers,
                 rule.action
             ),
+            ShortcutPreview::Pending(kind, ms) => {
+                println!("layer=base rule=pending action={kind:?} timeout_ms={ms}")
+            }
             ShortcutPreview::Forward => println!("layer=base rule=none action=forward"),
             ShortcutPreview::EmergencyPause => {
                 println!("layer=base rule=none action=emergency_pause")

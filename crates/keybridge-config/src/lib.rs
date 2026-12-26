@@ -19,7 +19,8 @@ use std::{
 
 use arc_swap::ArcSwap;
 use keybridge_engine::{
-    Engine, KeyMapping, KeyRule, LayerMode, MappingAction, Modifiers, ScopedRule, TapHoldMapping,
+    Engine, InputPattern, KeyMapping, KeyRule, LayerMode, MappingAction, Modifiers, PatternKind,
+    ScopedRule, TapHoldMapping,
 };
 use keybridge_model::{DeviceId, KeyCode};
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -36,6 +37,7 @@ pub struct CompiledConfig {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShortcutPreview {
     Rule(keybridge_engine::RuleMatch),
+    Pending(PatternKind, u64),
     EmergencyPause,
     Forward,
 }
@@ -75,7 +77,12 @@ impl CompiledConfig {
         }
         Ok(engine
             .lookup_with_modifiers(DeviceId(0), key, modifiers)
-            .map_or(ShortcutPreview::Forward, ShortcutPreview::Rule))
+            .map_or(ShortcutPreview::Forward, |rule| match rule.action {
+                MappingAction::AwaitPattern(kind, timeout) => {
+                    ShortcutPreview::Pending(kind, timeout / 1_000_000)
+                }
+                _ => ShortcutPreview::Rule(rule),
+            }))
     }
 }
 
@@ -435,7 +442,10 @@ pub struct RuleDocument {
     #[serde(default)]
     pub priority: i32,
     pub layer: Option<u8>,
-    pub from: u16,
+    pub from: Option<u16>,
+    pub chord: Option<Vec<u16>>,
+    pub sequence: Option<Vec<u16>>,
+    pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub modifiers: Vec<String>,
     pub action: ActionDocument,
@@ -477,6 +487,44 @@ pub enum ActionDocument {
         #[serde(default = "default_hold_on_other_key")]
         hold_on_other_key: bool,
     },
+}
+
+impl RuleDocument {
+    fn input(&self, field: &str) -> Result<(KeyCode, Option<InputPattern>), ConfigError> {
+        let (kind, raw, default_ms) = match (self.from, &self.chord, &self.sequence) {
+            (Some(key), None, None) if self.timeout_ms.is_none() => {
+                return Ok((valid_key_code("from", key)?, None));
+            }
+            (None, Some(keys), None) => (PatternKind::Chord, keys, 60),
+            (None, None, Some(keys)) => (PatternKind::Sequence, keys, 400),
+            _ => {
+                return Err(ConfigError::Engine(format!(
+                    "{field}: choose one of from, chord, sequence. Only multi-key inputs accept timeout_ms"
+                )));
+            }
+        };
+        let keys = raw
+            .iter()
+            .map(|&key| valid_key_code("pattern", key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let first = *keys
+            .first()
+            .ok_or_else(|| ConfigError::Engine(format!("{field}: empty input")))?;
+        let ms = self.timeout_ms.unwrap_or(default_ms);
+        if !(1..=5000).contains(&ms) {
+            return Err(ConfigError::Engine(format!(
+                "{field}: timeout_ms must be 1..=5000"
+            )));
+        }
+        Ok((
+            first,
+            Some(InputPattern {
+                kind,
+                keys,
+                timeout_ns: ms * 1_000_000,
+            }),
+        ))
+    }
 }
 
 fn default_hold_on_other_key() -> bool {
@@ -596,7 +644,7 @@ impl ConfigDocument {
             };
             let field = format!("rule {}", index + 1);
             let modifiers = resolver.resolve(&rule.modifiers, &field)?;
-            let from = valid_key_code("from", rule.from)?;
+            let (from, pattern) = rule.input(&field)?;
             let action = match rule.action {
                 ActionDocument::Shortcut { to, ref modifiers } => MappingAction::Shortcut {
                     key: valid_key_code("to", to)?,
@@ -625,7 +673,7 @@ impl ConfigDocument {
                 } => MappingAction::TapLayer {
                     tap: valid_key_code("tap", tap)?,
                     target,
-                    timeout_ns: timeout_ns(rule.from, timeout_ms)?,
+                    timeout_ns: timeout_ns(from.0, timeout_ms)?,
                     hold_on_other_key,
                 },
                 ActionDocument::Key { to } => MappingAction::Key(valid_key_code("to", to)?),
@@ -635,7 +683,7 @@ impl ConfigDocument {
                     timeout_ms,
                     hold_on_other_key,
                 } => {
-                    let timeout_ns = timeout_ns(rule.from, timeout_ms)?;
+                    let timeout_ns = timeout_ns(from.0, timeout_ms)?;
                     MappingAction::TapHold(TapHoldMapping {
                         tap: valid_key_code("tap", tap)?,
                         hold: valid_key_code("hold", hold)?,
@@ -644,15 +692,18 @@ impl ConfigDocument {
                     })
                 }
             };
-            rules.push(ScopedRule {
-                modifiers,
-                layer: rule.layer,
-                rule: KeyRule { from, action },
-                priority: rule.priority,
-                apps,
-            });
+            rules.push((
+                ScopedRule {
+                    modifiers,
+                    layer: rule.layer,
+                    rule: KeyRule { from, action },
+                    priority: rule.priority,
+                    apps,
+                },
+                pattern,
+            ));
         }
-        Engine::from_scoped_rules(rules)
+        Engine::from_inputs(rules)
             .map_err(|error| ConfigError::Engine(format!("{}: {error:?}", platform.name())))
     }
 }
