@@ -18,7 +18,14 @@ use objc2_app_kit::{
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{NSNotificationCenter, NSObjectProtocol, NSOperationQueue};
-use std::{thread, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 pub(crate) struct Observer {
     center: Retained<NSNotificationCenter>,
@@ -28,6 +35,7 @@ pub(crate) struct Observer {
 fn refresh(foreground: &Foreground) -> bool {
     let bundle = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
+        .filter(|app| app.isActive())
         .and_then(|app| app.bundleIdentifier())
         .map(|id| id.to_string());
     foreground.publish(bundle.as_deref());
@@ -51,28 +59,44 @@ impl Observer {
         foreground: &Foreground,
         read: fn(&Foreground) -> bool,
     ) -> Self {
-        // SDK 导出的通知名常量。失活时立即清空，避免沿用上一个应用。
+        // 新应用激活和旧应用失活没有固定先后顺序，两者都以当前前台为准。
+        // 睡眠和会话失活分别阻止迟到的应用通知恢复规则。
+        const SLEEP: u8 = 1;
+        const INACTIVE_SESSION: u8 = 2;
+        let suspended = Arc::new(AtomicU8::new(0));
         let notifications = unsafe {
             [
-                (NSWorkspaceDidActivateApplicationNotification, true),
-                (NSWorkspaceDidDeactivateApplicationNotification, false),
-                (NSWorkspaceDidWakeNotification, true),
-                (NSWorkspaceWillSleepNotification, false),
-                (NSWorkspaceSessionDidBecomeActiveNotification, true),
-                (NSWorkspaceSessionDidResignActiveNotification, false),
+                (NSWorkspaceDidActivateApplicationNotification, 0, 0),
+                (NSWorkspaceDidDeactivateApplicationNotification, 0, 0),
+                (NSWorkspaceDidWakeNotification, 0, SLEEP),
+                (NSWorkspaceWillSleepNotification, SLEEP, 0),
+                (
+                    NSWorkspaceSessionDidBecomeActiveNotification,
+                    0,
+                    INACTIVE_SESSION,
+                ),
+                (
+                    NSWorkspaceSessionDidResignActiveNotification,
+                    INACTIVE_SESSION,
+                    0,
+                ),
             ]
         };
         let mut tokens = Vec::with_capacity(notifications.len());
-        for (name, active) in notifications {
+        for (name, set, clear) in notifications {
             let publisher = foreground.clone();
+            let suspended = Arc::clone(&suspended);
             let block = RcBlock::new(move |_| {
-                if active {
+                // 通知在主队列串行执行，状态只在这些闭包之间共享。
+                let state = (suspended.load(Ordering::Relaxed) | set) & !clear;
+                suspended.store(state, Ordering::Relaxed);
+                if state == 0 {
                     read(&publisher);
                 } else {
                     publisher.publish(None);
                 }
             });
-            // 闭包只持有可跨线程的发布端，不借用观察器或引擎。回调在主队列串行执行。
+            // 闭包不借用观察器或引擎。
             tokens.push(unsafe {
                 center.addObserverForName_object_queue_usingBlock(Some(name), None, queue, &block)
             });
@@ -134,33 +158,44 @@ mod tests {
             .unwrap();
             let publisher = engine.bind_foreground().unwrap();
             let center = NSNotificationCenter::new();
+            let matches = || engine.lookup_rule(DeviceId(0), KeyCode(4)).is_some();
+            // macOS 27.2.1 实测会先激活新应用，再送达旧应用的失活通知。
             let observer = Observer::subscribe(center.clone(), None, &publisher, |f| {
                 f.publish(Some("test.app"));
                 true
             });
-            let matches = || engine.lookup_rule(DeviceId(0), KeyCode(4)).is_some();
             // 只在进程内私有通知中心模拟事件，不影响桌面焦点。
             unsafe {
-                for (on, off) in [
-                    (
-                        NSWorkspaceDidActivateApplicationNotification,
-                        NSWorkspaceDidDeactivateApplicationNotification,
-                    ),
-                    (
-                        NSWorkspaceDidWakeNotification,
-                        NSWorkspaceWillSleepNotification,
-                    ),
-                    (
-                        NSWorkspaceSessionDidBecomeActiveNotification,
-                        NSWorkspaceSessionDidResignActiveNotification,
-                    ),
-                ] {
-                    center.postNotificationName_object(on, None);
-                    assert!(matches());
-                    center.postNotificationName_object(off, None);
-                    assert!(!matches());
-                }
+                let on = NSWorkspaceDidActivateApplicationNotification;
+                let off = NSWorkspaceDidDeactivateApplicationNotification;
+                center.postNotificationName_object(on, None);
+                assert!(matches());
+                center.postNotificationName_object(off, None);
+                assert!(matches(), "旧应用的失活通知不能清空新应用");
+                center.postNotificationName_object(NSWorkspaceWillSleepNotification, None);
+                assert!(!matches());
+                center.postNotificationName_object(off, None);
+                assert!(!matches());
+                center.postNotificationName_object(
+                    NSWorkspaceSessionDidResignActiveNotification,
+                    None,
+                );
+                center.postNotificationName_object(NSWorkspaceDidWakeNotification, None);
+                center.postNotificationName_object(on, None);
+                assert!(!matches());
+                center.postNotificationName_object(
+                    NSWorkspaceSessionDidBecomeActiveNotification,
+                    None,
+                );
+                assert!(matches());
                 drop(observer);
+                let unknown = Observer::subscribe(center.clone(), None, &publisher, |f| {
+                    f.publish(None);
+                    false
+                });
+                center.postNotificationName_object(off, None);
+                assert!(!matches());
+                drop(unknown);
                 center.postNotificationName_object(
                     NSWorkspaceDidActivateApplicationNotification,
                     None,
