@@ -1,0 +1,42 @@
+# 仅在空白记事本中验收。切到英文输入，关闭 Caps Lock。
+schema_version = 1
+profile = "windows-notepad"
+
+[apps.notepad]
+windows = ["notepad.exe"]
+
+# F6 → a，F7 → B
+[[rules]]
+app = "notepad"
+from = 63
+action = { type = "key", to = 4 }
+
+[[rules]]
+app = "notepad"
+from = 64
+action = { type = "shortcut", to = 5, modifiers = ["Shift"] }
+
+# 同时按 J 和 K → c，快速点按两次 F8 → d
+[[rules]]
+app = "notepad"
+chord = [13, 14]
+timeout_ms = 100
+action = { type = "key", to = 6 }
+
+[[rules]]
+app = "notepad"
+sequence = [65, 65]
+timeout_ms = 500
+action = { type = "key", to = 7 }
+
+# F9 → Unicode 文本
+[[rules]]
+app = "notepad"
+from = 66
+action = { type = "text", text = "你好，KeyBridge！" }
+
+# F10 短按 → e，长按 → 左 Ctrl
+[[rules]]
+app = "notepad"
+from = 67
+action = { type = "tap_hold", tap = 8, hold = 224, timeout_ms = 200, hold_on_other_key = true }
