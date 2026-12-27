@@ -193,9 +193,33 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+### Windows 实体键盘验收
+
+在项目根目录打开 PowerShell，确认没有其他 KeyBridge 实例。启动[记事本测试配置](examples/windows-notepad.toml)后，所有记事本窗口和标签页都会受影响。请使用空白标签页，切换到英文美式布局，关闭 Caps Lock。笔记本电脑可能需要配合 Fn 使用功能键。
+
+```powershell
+cargo run -p keybridge-daemon -- --config examples/windows-notepad.toml
+```
+
+等终端显示 `capture=Active` 后切到空白页，依次执行以下操作。
+
+| 实体键盘操作 | 预期结果 |
+| --- | --- |
+| 点按 F6，再点按 F7 | 输入 `aB` |
+| 100 ms 内按下 J 和 K，两个键同时按住后再松开 | 追加一个 `c`，没有多余的 `j` 或 `k` |
+| 500 ms 内点按两次 F8 | 追加一个 `d` |
+| 短按 F10，200 ms 内松开 | 追加一个 `e` |
+| 按 G，再按 Shift+G | 追加 `gG`，检查未映射键和大小写 |
+| 按 F9 | 全文为 `aBcdegG你好，KeyBridge！` |
+| 按住 F10 半秒后按 A，松开两个键 | Ctrl+A 全选文本 |
+| 按右箭头取消选择，再按 G | 末尾追加小写 `g`，没有残留 Ctrl 或 Shift |
+| 切到其他应用的空白编辑区按 F6，再切回记事本按 F6 | 其他应用保留原行为，记事本追加 `a` |
+
+按 Ctrl+Alt+Shift+Esc 暂停映射，确认 F6 不再输入 `a`。切回服务终端按 Ctrl+C 退出，确认看到 `KeyBridge stopped`。这些步骤检查编辑器中的实际效果，不核验事件来源标记。
+
 ### Windows 验证范围
 
-在 Windows 11（内部版本 26100）上使用 Rust 1.101.0（`x86_64-pc-windows-gnu`）原生运行上述检查，100 项测试通过，5 份示例配置均通过 `--check-config`。使用 `apps.toml` 诊断时成功识别初始前台进程，使用 `minimal-config.toml` 时未请求前台识别。
+在 Windows 11（内部版本 26100）上使用 Rust 1.101.0（`x86_64-pc-windows-gnu`）原生运行工作区检查，100 项测试通过，6 份示例配置均通过 `--check-config`。使用 `apps.toml` 诊断时成功识别初始前台进程，使用 `minimal-config.toml` 时未请求前台识别。
 
 使用仅匹配虚构进程名的临时规则启动服务，确认 `WH_KEYBOARD_LL` 安装成功。写入无效 TOML 后，服务报告错误并保留原配置名称。写入有效配置后，服务切换到新配置并清除错误，最后通过 Ctrl+C 正常退出。
 
