@@ -194,7 +194,7 @@ action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_ot
 - 已测试标志转换及合成序列。当前终端执行组合键示例的 `--diagnose` 得到 `event_tap=unavailable (permission_denied)`，尚未验收新路径的实体按键、正式签名身份和 LaunchAgent 启动。
 - 使用 `IOHIDManager` 做物理设备枚举、匹配和设备输入/插拔通知。公开 API 可注册设备匹配、设备移除和输入值回调，但这不等价于拥有全局事件过滤能力。
 - 需要按实际调用路径引导用户授予 Input Monitoring 和/或 Accessibility 权限。Apple 将 Input Monitoring 定义为允许应用在其他应用前台时监视键盘、鼠标或触控板输入，`CGEventTapCreate` 对键盘事件还要求 root 或启用辅助设备访问。具体授权组合需按目标 macOS 版本和签名分发方式验证。会话级 event tap 不采用仅 root 可创建的 HID 入口。权限不可用时只展示引导，不以 root 常驻服务作为默认补救方式。
-- 应用规则通过 AppKit 的 `NSWorkspace.notificationCenter` 监听应用激活与失活、睡眠唤醒及会话切换。服务主线程在原有等待窗口内运行默认模式 RunLoop，初始化及激活时读取 `frontmostApplication.bundleIdentifier`，失活时清空，后端退出时注销。EventTap 线程不调用 AppKit。
+- 应用规则通过 AppKit 的 `NSWorkspace.notificationCenter` 监听应用激活与失活、睡眠唤醒及会话切换。服务主线程在原有等待窗口内运行默认模式 RunLoop，初始化、应用激活和失活时都重新读取 `frontmostApplication`，仅在 `isActive` 为真时使用其 Bundle ID。macOS 27.2.1 实测新应用的激活通知可先于旧应用的失活通知送达，不能依靠通知顺序清空前台。睡眠和会话失活分别暂停应用匹配，两个条件都解除后重新读取。后端退出时注销观察器。EventTap 线程不调用 AppKit。
 
 ### 5.3 Linux（后续版本）
 

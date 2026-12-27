@@ -8,7 +8,7 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 
 - 平台无关键盘规则引擎，包含单键映射、组合键输入与输出、跨平台 `Primary`、多键同时按（Chords）、按键序列、Tap-Hold、虚拟层、松开触发、按键释放清理、暂停/恢复和 `Ctrl+Alt+Shift+Escape` 紧急透传组合键。
 - macOS 会话级 `CGEventTap` 键盘后端（含显式生命周期状态机、有界退避恢复、RAII Tap/RunLoop/定时器清理、IOKit 睡眠/唤醒通知、`IOHIDManager` 键盘枚举与拔出安全释放、无弹窗权限预检），以及 Windows `WH_KEYBOARD_LL` 与 `SendInput` 键盘后端。
-- App Alias、应用专属规则、显式优先级和基础层离线查询。前台观察器按需启用，macOS 和 Windows 的实际切换效果仍待验收。
+- App Alias、应用专属规则、显式优先级和基础层离线查询。前台观察器按需启用。macOS 27.2.1 已验证切入和切出测试应用时的规则匹配，Windows 切换效果待验收。
 - Unicode 文本片段、按平台配置的外部程序和参数。动作通过有界队列在后台执行，目标应用和输入法兼容性待实测。
 - TOML schema v1 校验、原生文件变化监听、原子快照替换和配置错误回滚。
 - 前台运行的 `keybridge-daemon` 命令行服务，支持 `--diagnose` 环境诊断、结构化健康状态输出（仅在离散状态变更时打印）；配置变化后会重启后端并在启动失败时尝试恢复旧配置。
@@ -147,6 +147,8 @@ Chrome 同时属于 `browser` 和 `chrome`，第 4 条规则的 `priority = 10` 
 - macOS 的 `--caps-lock-via-f18` 会修改键盘级映射。即使只有某个应用使用 Caps Lock，其他应用收到的未命中事件也可能是 F18。应用示例不需要该选项。
 
 确认环境权限后可运行 `cargo run -p keybridge-daemon -- --config examples/apps.toml`。使用 `--diagnose` 时，`foreground_initial=identified` 仅表示读到了初始前台标识，`not_requested` 表示当前配置不需要前台通知。应用规则、多键输入、文本及命令动作均可启用前台观察。识别失败时只匹配全局规则。系统前台通知存在延迟，快速切换窗口时的首键仍待实测。
+
+macOS 27.2.1 本机验收使用临时签名的 Release 应用。验收窗口与 Finder 往返三轮，六次前台规则查询均符合预期。另一次实体键盘测试先启动服务再切入验收窗口，未重载配置。窗口通过事件来源标记核验了单键、Shift 组合输出、同时按、连续按和 Unicode 文本事件，并确认未映射键透传。文本检查只覆盖事件内容，输入法和目标编辑器的最终显示仍待验证。
 
 ## 进阶键盘示例
 
