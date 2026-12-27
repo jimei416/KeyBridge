@@ -170,12 +170,12 @@ action = { type = "tap_hold", tap = 41, hold = 224, timeout_ms = 180, hold_on_ot
 
 **输出**
 
-- 键盘后端安装 Hook 前通过 `GetAsyncKeyState` 读取左右修饰键初值。运行时按扫描码和 extended 位处理事件。组合输出通过 `SendInput` 按序分批发送，每批最多 16 个事件，设置 `dwExtraInfo` 标记并按返回数量跟踪已发事件。扫描码往返测试和 Windows GNU 交叉检查已通过。AltGr、非英语布局、NumLock 两种状态下的连发、系统菜单和部分注入失败仍待实机验证。鼠标和滚轮输出尚未接入。
+- 键盘后端安装 Hook 前通过 `GetAsyncKeyState` 读取左右修饰键初值。运行时按扫描码和 extended 位处理事件。组合输出通过 `SendInput` 按序分批发送，每批最多 16 个事件，设置 `dwExtraInfo` 标记并按返回数量跟踪已发事件。扫描码往返测试和 Windows GNU 原生工作区测试已通过。用户在 Windows 11（内部版本 26100）上确认记事本实体键盘测试通过，未逐项检查输出事件标记。AltGr、非英语布局、NumLock 两种状态下的连发、系统菜单和部分注入失败仍待实机验证。鼠标和滚轮输出尚未接入。
 - `SendInput` 受 UIPI 限制，较低完整性级别进程不能向较高完整性级别注入。针对管理员运行的应用、登录/UAC 安全桌面及部分游戏输入路径，界面应报告“输出不受支持/受限”，不自动请求全局管理员权限。
 
 **上下文与游戏退避**
 
-- 应用规则已接入独立消息线程上的 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)`。启动和切换时读取前台窗口所属 PID，以 `PROCESS_QUERY_LIMITED_INFORMATION` 调用 `QueryFullProcessImageNameW` 并仅用文件名匹配。窗口失效、权限不足、观察器不可用时回退全局。只通过 Windows GNU 目标交叉检查，未验证实机通知、提权窗口和安全桌面。
+- 应用规则已接入独立消息线程上的 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)`。启动和切换时读取前台窗口所属 PID，以 `PROCESS_QUERY_LIMITED_INFORMATION` 调用 `QueryFullProcessImageNameW` 并仅用文件名匹配。窗口失效、权限不足、观察器不可用时回退全局。Windows 11 实机诊断已确认可识别初始前台进程，跨应用切换通知、提权窗口和安全桌面仍待单独验证。
 - 以下游戏退避仍是设计目标。进入用户排除名单或已知受保护游戏时，切入 `Disarmed` 状态并卸载键鼠低级钩子，由独立前台窗口观察器等待离开该应用后再恢复。提供手动“游戏模式”开关，便于启动游戏前先卸载钩子。检测不确定或进程无法识别时，对高风险 Profile 默认纯透传。
 - 全屏状态只作为附加信号，不作为游戏/反作弊识别的充分条件。不要扫描或读写游戏进程内存，不做 DLL 注入，不使用内核过滤驱动。
 - 应用排除配置能明确承诺“KeyBridge 不主动重映射此应用的事件”。它不能保证第三方反作弊忽略钩子注册或系统输入注入。需要每个目标游戏实测和发布支持清单。
