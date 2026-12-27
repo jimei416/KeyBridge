@@ -17,7 +17,7 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 
 - 只有键盘路径，鼠标按键、滚轮和拖拽映射尚未实现。
 - 没有 Tauri 配置界面、托盘、登录自启、权限引导、游戏退避、窗口标题或窗口类名匹配。
-- Windows 代码已做 GNU 目标交叉编译检查，但未在 Windows 实机验证。macOS 正式签名身份、LaunchAgent 登录启动、运行时权限撤销、带按住键的物理睡眠/唤醒与热插拔以及长时间稳态 RSS/CPU 仍尚未实机验收。
+- Windows 已在本机验证服务启停和配置重载，实体键盘映射与应用切换仍待验收。macOS 正式签名身份、LaunchAgent 登录启动、运行时权限撤销、带按住键的物理睡眠/唤醒与热插拔以及长时间稳态 RSS/CPU 仍尚未实机验收。
 - Windows 低级 Hook 不提供物理键盘设备句柄，当前不能按多把物理键盘区分规则。
 
 架构方案包含更大的后续目标。上面列出的限制应视为当前实现边界。
@@ -185,13 +185,21 @@ action = { type = "on_release", to = 41 }
 
 ## 开发
 
-在 macOS 开发机运行完整本地检查：
+在 macOS 或 Windows 开发机运行完整本地检查。使用 Windows GNU 工具链时，确保当前终端的 PATH 能找到 MinGW-w64 的 `dlltool.exe` 和 `as.exe`。
 
 ```sh
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+### Windows 验证范围
+
+在 Windows 11（内部版本 26100）上使用 Rust 1.101.0（`x86_64-pc-windows-gnu`）原生运行上述检查，100 项测试通过，5 份示例配置均通过 `--check-config`。使用 `apps.toml` 诊断时成功识别初始前台进程，使用 `minimal-config.toml` 时未请求前台识别。
+
+使用仅匹配虚构进程名的临时规则启动服务，确认 `WH_KEYBOARD_LL` 安装成功。写入无效 TOML 后，服务报告错误并保留原配置名称。写入有效配置后，服务切换到新配置并清除错误，最后通过 Ctrl+C 正常退出。
+
+这次测试未触发实体按键。后端会放行带有 `LLKHF_INJECTED` 标记的模拟输入，仍需用实体键盘验证拦截、透传、`SendInput` 输出、前台切换和按住键时的释放行为。
 
 交叉检查 Windows GNU 目标：
 
