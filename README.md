@@ -219,7 +219,7 @@ cargo run -p keybridge-daemon -- --config examples/windows-notepad.toml
 
 ### Windows 验证范围
 
-在 Windows 11（内部版本 26100）上使用 Rust 1.101.0（`x86_64-pc-windows-gnu`）原生运行工作区检查，100 项测试通过，6 份示例配置均通过 `--check-config`。使用 `apps.toml` 诊断时成功识别初始前台进程，使用 `minimal-config.toml` 时未请求前台识别。
+在 Windows 11（内部版本 26100）上使用 Rust 1.101.0（`x86_64-pc-windows-gnu`）原生运行工作区检查，101 项测试通过，6 份示例配置均通过 `--check-config`。使用 `apps.toml` 诊断时成功识别初始前台进程，使用 `minimal-config.toml` 时未请求前台识别。
 
 使用仅匹配虚构进程名的临时规则启动服务，确认 `WH_KEYBOARD_LL` 安装成功。写入无效 TOML 后，服务报告错误并保留原配置名称。写入有效配置后，服务切换到新配置并清除错误，最后通过 Ctrl+C 正常退出。
 
@@ -234,7 +234,9 @@ cargo run -p keybridge-daemon -- --config examples/windows-notepad.toml
 | 松键后进入 S3，唤醒并解锁 | 系统记录 Kernel-Power 事件 42 和 107。同一服务进程未重启，A → B → A 仍依次收到 F8、F9、F8 |
 | 在 A 按 Ctrl+Alt+Shift+Esc，松开后点按 F6 | 服务仍在运行，A 收到 F6。重启后再次收到 F8 |
 
-本次只覆盖一次空闲 S3 循环。Windows 后端尚未实现电源通知。测试启动器设置忽略 Ctrl+C 后，继承该设置的服务未响应 Ctrl+C，需强制结束。启动器恢复默认处理后，连续 5 次正常退出。
+本次只覆盖一次空闲 S3 循环。Windows 后端尚未实现电源通知。
+
+Windows 服务在注册退出处理器后清除从启动器继承的 Ctrl+C 忽略状态。普通启动与启动器忽略 Ctrl+C 两种情况各实测 5 次，均打印 `KeyBridge stopped` 并以退出码 0 结束。可用 `cargo test -p keybridge-daemon --test windows_ctrl_c` 在独立控制台复测继承场景。
 
 交叉检查 Windows GNU 目标：
 
