@@ -260,6 +260,9 @@ fn run() -> Result<(), String> {
 
     ctrlc::set_handler(|| STOP_REQUESTED.store(true, Ordering::Release))
         .map_err(|error| format!("cannot register shutdown handler: {error}"))?;
+    #[cfg(target_os = "windows")]
+    keybridge_windows::enable_ctrl_c()
+        .map_err(|error| format!("cannot enable Ctrl+C handling: {error}"))?;
 
     let watcher = ConfigFileWatcher::start(&config_path)
         .map_err(|error| format!("cannot start config watcher: {error:?}"))?;

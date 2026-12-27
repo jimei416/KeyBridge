@@ -12,6 +12,19 @@ mod foreground;
 #[cfg(target_os = "windows")]
 pub use foreground::diagnose_foreground;
 
+/// 在注册退出处理器后调用，清除当前进程从启动器继承的 Ctrl+C 忽略状态。
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+pub fn enable_ctrl_c() -> std::io::Result<()> {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    // 空处理器配合 FALSE 只恢复 Ctrl+C 分发，不会移除已注册的处理器。
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(not(target_os = "windows"))]
 use keybridge_engine::Engine;
 #[cfg(any(target_os = "windows", test))]

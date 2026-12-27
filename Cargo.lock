@@ -192,6 +192,7 @@ dependencies = [
  "keybridge-macos",
  "keybridge-model",
  "keybridge-windows",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
