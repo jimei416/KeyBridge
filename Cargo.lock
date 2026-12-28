@@ -290,9 +290,12 @@ dependencies = [
  "ctrlc",
  "keybridge-config",
  "keybridge-engine",
+ "keybridge-ipc",
  "keybridge-macos",
  "keybridge-model",
  "keybridge-windows",
+ "serde_json",
+ "tempfile",
  "windows-sys 0.101.0",
 ]
 

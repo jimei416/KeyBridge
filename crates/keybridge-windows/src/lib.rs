@@ -145,12 +145,20 @@ mod platform {
             self.thread.as_ref().is_none_or(JoinHandle::is_finished)
         }
 
-        pub fn stop(mut self) -> Result<(), WindowsBackendError> {
-            let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
-            if posted == 0 {
-                return Err(WindowsBackendError::MessageLoopFailed);
+        pub fn stop(self) -> Result<(), WindowsBackendError> {
+            self.stop_and_read_pause().map(|_| ())
+        }
+
+        /// 等待最后一次输入回调结束后读取暂停标记，避免热重载覆盖紧急暂停。
+        pub fn stop_and_read_pause(mut self) -> Result<bool, WindowsBackendError> {
+            if !self.is_finished() {
+                let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+                if posted == 0 && !self.is_finished() {
+                    return Err(WindowsBackendError::MessageLoopFailed);
+                }
             }
-            self.join()
+            self.join()?;
+            Ok(self.emergency_paused())
         }
 
         fn join(&mut self) -> Result<(), WindowsBackendError> {

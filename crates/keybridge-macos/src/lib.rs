@@ -13,7 +13,7 @@ mod ffi;
 #[cfg(target_os = "macos")]
 mod foreground;
 #[cfg(target_os = "macos")]
-pub use foreground::diagnose_foreground;
+pub use foreground::{diagnose_foreground, wake_workspace};
 mod lifecycle;
 
 pub use lifecycle::{
@@ -662,9 +662,19 @@ mod platform {
             self.health.snapshot()
         }
 
-        pub fn stop(mut self) -> Result<(), MacBackendError> {
+        pub fn emergency_paused(&self) -> bool {
+            self.health.emergency_paused.load(Ordering::Acquire)
+        }
+
+        pub fn stop(self) -> Result<(), MacBackendError> {
+            self.stop_and_read_pause().map(|_| ())
+        }
+
+        /// 等待最后一次输入回调结束后读取暂停标记，避免热重载覆盖紧急暂停。
+        pub fn stop_and_read_pause(mut self) -> Result<bool, MacBackendError> {
             self.request_stop();
-            self.join()
+            self.join()?;
+            Ok(self.emergency_paused())
         }
 
         fn request_stop(&mut self) {

@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 ctrlc = "3.4"
+keybridge-ipc = { path = "../keybridge-ipc" }
+serde_json = "1"
 keybridge-config = { path = "../keybridge-config" }
 keybridge-engine = { path = "../keybridge-engine" }
 
@@ -17,6 +19,7 @@ keybridge-macos = { path = "../keybridge-macos" }
 keybridge-windows = { path = "../keybridge-windows" }
 
 [dev-dependencies]
+tempfile = "3"
 keybridge-model = { path = "../keybridge-model" }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]

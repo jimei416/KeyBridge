@@ -1,5 +1,5 @@
 //! 配置编辑与保存只在控制线程运行，永远不在输入回调中执行。
-use super::{ConfigDocument, ConfigError};
+use super::{CompiledConfig, ConfigDocument, ConfigError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -143,12 +143,21 @@ fn parse(source: &str) -> Result<ConfigDocument, Diagnostic> {
 /// 返回首个错误，校验与运行时共用同一个双平台编译器。
 pub fn validate_toml(source: &str) -> Result<ConfigDocument, Diagnostic> {
     let document = parse(source)?;
+    compile(document.clone(), source)?;
+    Ok(document)
+}
+
+fn compile(document: ConfigDocument, source: &str) -> Result<CompiledConfig, Diagnostic> {
     let mut at = Location::default();
-    document
-        .clone()
+    let mut config = document
         .compile_at(&mut at)
         .map_err(|e| Diagnostic::semantic(source, at, e))?;
-    Ok(document)
+    config.source = Some(source.into());
+    Ok(config)
+}
+
+pub fn compile_with_diagnostics(source: &str) -> Result<CompiledConfig, Diagnostic> {
+    compile(parse(source)?, source)
 }
 
 fn encode_error() -> Diagnostic {
@@ -275,7 +284,16 @@ impl From<io::Error> for SaveError {
 
 /// expected 为打开文件时的内容版本。None 仅允许新建。文件替换前再次核对外部修改。
 pub fn save_atomic(path: &Path, expected: Option<&str>, source: &str) -> Result<String, SaveError> {
-    validate_toml(source).map_err(SaveError::Invalid)?;
+    save_snapshot(path, expected, source).map(|_| revision(source))
+}
+
+/// 返回与写入内容一致的编译结果，服务无需再次读取或解析刚保存的文件。
+pub fn save_snapshot(
+    path: &Path,
+    expected: Option<&str>,
+    source: &str,
+) -> Result<CompiledConfig, SaveError> {
+    let compiled = compile_with_diagnostics(source).map_err(SaveError::Invalid)?;
     static WRITER: Mutex<()> = Mutex::new(());
     let _guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let dir = path
@@ -303,5 +321,5 @@ pub fn save_atomic(path: &Path, expected: Option<&str>, source: &str) -> Result<
             }
         })?;
     }
-    Ok(revision(source))
+    Ok(compiled)
 }

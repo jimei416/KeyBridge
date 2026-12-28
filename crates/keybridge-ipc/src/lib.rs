@@ -122,6 +122,7 @@ async fn serve(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     queue: mpsc::SyncSender<Call>,
     events: Events,
+    notify: Arc<dyn Fn() + Send + Sync>,
 ) -> io::Result<()> {
     let mut subscription = None;
     let reply = match timeout(IO_TIMEOUT, read_frame::<Request>(&mut stream)).await? {
@@ -139,6 +140,7 @@ async fn serve(
             if queue.try_send(Call { request, reply }).is_err() {
                 Reply::Error(ErrorCode::Busy)
             } else {
+                notify();
                 timeout(REQUEST_TIMEOUT, receiver)
                     .await
                     .ok()
@@ -181,7 +183,16 @@ pub struct Server {
 
 impl Server {
     pub fn bind(name: &str) -> io::Result<Self> {
+        Self::bind_with_notify(name, || {})
+    }
+
+    /// 回调仅唤醒控制线程，不能在这里启动后端或等待处理结果。
+    pub fn bind_with_notify(
+        name: &str,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         check_name(name)?;
+        let notify = Arc::new(notify);
         let name = name.to_owned();
         let (tx, queue) = mpsc::sync_channel(CONNECTIONS);
         let (events, _) = broadcast::channel(64);
@@ -208,9 +219,10 @@ impl Server {
                     let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
                     let queue = tx.clone();
                     let events = publisher.clone();
+                    let notify = notify.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let _ = serve(stream, queue, events).await;
+                        let _ = serve(stream, queue, events, notify).await;
                     });
                 }
             });

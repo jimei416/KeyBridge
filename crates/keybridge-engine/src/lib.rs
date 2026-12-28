@@ -240,6 +240,11 @@ impl Engine {
         })
     }
 
+    /// 只计算本平台展开后可命中的规则。空配置或仅含异平台规则时无需捕获输入。
+    pub fn has_keyboard_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
     /// 平台适配层据此决定是否需要启用特定输入路径。
     pub fn maps_source(&self, key: KeyCode) -> bool {
         self.rules.maps_source(key)

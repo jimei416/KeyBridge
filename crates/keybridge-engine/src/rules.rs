@@ -260,6 +260,10 @@ impl Rules {
         })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.winners.is_empty()
+    }
+
     pub fn maps_source(&self, key: KeyCode) -> bool {
         self.winners.keys().any(|&(_, source, _, _)| source == key)
     }

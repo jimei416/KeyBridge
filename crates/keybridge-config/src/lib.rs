@@ -10,7 +10,10 @@ mod actions;
 mod editor;
 pub use actions::{CommandTargets, OutputAction, Program};
 use editor::Location;
-pub use editor::{Diagnostic, SaveError, revision, save_atomic, validate_toml};
+pub use editor::{
+    Diagnostic, SaveError, compile_with_diagnostics, revision, save_atomic, save_snapshot,
+    validate_toml,
+};
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -139,6 +142,14 @@ impl ConfigFileWatcher {
     /// Registers the native watcher, explicitly loads the initial file, and
     /// returns only after both startup steps succeed.
     pub fn start(path: impl AsRef<Path>) -> Result<Self, WatchStartError> {
+        Self::start_with_notify(path, || {})
+    }
+
+    /// 状态排队后唤醒同时等待 IPC 的服务控制线程。
+    pub fn start_with_notify(
+        path: impl AsRef<Path>,
+        notify: impl Fn() + Send + 'static,
+    ) -> Result<Self, WatchStartError> {
         let path = absolute_path(path.as_ref()).map_err(WatchStartError::InitialRead)?;
         let parent = path
             .parent()
@@ -158,7 +169,11 @@ impl ConfigFileWatcher {
                     parent,
                     message_sender,
                     message_receiver,
-                    status_sender,
+                    move |status| {
+                        if status_sender.send(status).is_ok() {
+                            notify();
+                        }
+                    },
                     ready_sender,
                 );
             })
@@ -209,7 +224,7 @@ fn run_config_watcher(
     parent: PathBuf,
     callback_sender: Sender<WatchMessage>,
     messages: Receiver<WatchMessage>,
-    statuses: Sender<WatchStatus>,
+    publish: impl Fn(WatchStatus),
     ready: SyncSender<Result<Arc<ConfigStore>, WatchStartError>>,
 ) {
     let callback = move |result| {
@@ -254,7 +269,7 @@ fn run_config_watcher(
         let event = match result {
             Ok(event) => event,
             Err(error) => {
-                let _ = statuses.send(WatchStatus::WatchError {
+                publish(WatchStatus::WatchError {
                     message: error.to_string(),
                 });
                 continue;
@@ -282,7 +297,7 @@ fn run_config_watcher(
             match std::fs::read_to_string(&path) {
                 Ok(source) => match store.reload_toml(&source) {
                     Ok(config) => {
-                        let _ = statuses.send(WatchStatus::Reloaded {
+                        publish(WatchStatus::Reloaded {
                             profile: config.profile.clone(),
                         });
                         last_error = None;
@@ -294,7 +309,7 @@ fn run_config_watcher(
             }
         }
         if let Some(message) = last_error {
-            let _ = statuses.send(WatchStatus::ReloadRejected { message });
+            publish(WatchStatus::ReloadRejected { message });
         }
     }
     let _ = watcher.unwatch(&parent);

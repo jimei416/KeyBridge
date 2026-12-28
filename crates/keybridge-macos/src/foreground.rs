@@ -21,11 +21,20 @@ use objc2_foundation::{NSNotificationCenter, NSObjectProtocol, NSOperationQueue}
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::Duration,
 };
+
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// 仅唤醒主线程的前台通知等待，不停止输入线程的 RunLoop。
+pub fn wake_workspace() {
+    if WAITING.load(Ordering::Acquire) {
+        CFRunLoop::get_main().stop();
+    }
+}
 
 pub(crate) struct Observer {
     center: Retained<NSNotificationCenter>,
@@ -107,7 +116,9 @@ impl Observer {
     pub fn wait(&self, timeout: Duration) {
         autoreleasepool(|_| {
             // 使用服务原有的等待窗口处理通知，不按固定间隔查询前台应用。
+            WAITING.store(true, Ordering::Release);
             let result = CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, timeout, false);
+            WAITING.store(false, Ordering::Release);
             if result == CFRunLoopRunResult::Finished {
                 thread::sleep(timeout);
             }

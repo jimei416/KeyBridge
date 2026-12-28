@@ -3,24 +3,22 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod control;
 
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
-use keybridge_config::{ConfigFileWatcher, ShortcutPreview, WatchStatus};
+use keybridge_config::ShortcutPreview;
+use keybridge_ipc::{DEFAULT_ENDPOINT, Reply, Request};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ConfigHealth {
-    schema_version: u32,
     profile: String,
     watcher_healthy: bool,
     last_reload_error: Option<String>,
@@ -70,6 +68,11 @@ impl BackendHealthSnapshot {
     }
 }
 
+enum StopError {
+    ReleaseUnconfirmed(String),
+    Unavailable(String),
+}
+
 struct Service {
     backend: RunningBackend,
     worker: Option<actions::Worker>,
@@ -79,17 +82,24 @@ impl Service {
     fn start(config: &keybridge_config::CompiledConfig, bridge: bool) -> Result<Self, String> {
         let mut engine = config.new_engine();
         let worker = actions::Worker::start(&mut engine, config)?;
-        let backend = start_backend(engine, bridge)?;
-        Ok(Self { backend, worker })
+        match start_backend(engine, bridge) {
+            Ok(backend) => Ok(Self { backend, worker }),
+            Err(error) => {
+                if let Some(worker) = worker {
+                    worker.join()?;
+                }
+                Err(error)
+            }
+        }
     }
 
-    fn stop(self) -> Result<(), String> {
+    fn stop(self) -> Result<bool, StopError> {
         // 先注销捕获并丢弃发送端，再等待动作线程退出。不等待用户启动的应用退出。
         let result = self.backend.stop();
-        if let Some(worker) = self.worker {
-            worker.join()?;
-        }
-        result
+        let joined = self.worker.map(actions::Worker::join).transpose();
+        let paused = result?;
+        joined.map_err(StopError::Unavailable)?;
+        Ok(paused)
     }
 }
 
@@ -163,17 +173,26 @@ impl RunningBackend {
                 let finished = thread.is_finished();
                 let service = if finished {
                     "stopped"
+                } else if thread.emergency_paused() {
+                    "paused"
                 } else if config.watcher_healthy {
                     "running"
                 } else {
                     "degraded"
                 };
-                let capture = if finished { "Stopped" } else { "Active" }.to_owned();
+                let capture = if finished {
+                    "Stopped"
+                } else if thread.emergency_paused() {
+                    "EmergencyPaused"
+                } else {
+                    "HookInstalledUnverified"
+                }
+                .to_owned();
                 BackendHealthSnapshot {
                     key: BackendHealthKey {
                         service,
                         capture,
-                        power: "Awake".to_owned(),
+                        power: "Unknown".to_owned(),
                         devices: "UnsupportedByLlHook".to_owned(),
                         permissions: "NotApplicable".to_owned(),
                         config_watcher_healthy: config.watcher_healthy,
@@ -187,16 +206,23 @@ impl RunningBackend {
         }
     }
 
-    fn stop(self) -> Result<(), String> {
+    fn stop(self) -> Result<bool, StopError> {
         match self {
             #[cfg(target_os = "macos")]
-            Self::Mac(thread) => thread
-                .stop()
-                .map_err(|error| format!("macOS backend: {error:?}")),
+            Self::Mac(thread) => thread.stop_and_read_pause().map_err(|error| {
+                use keybridge_macos::MacBackendError;
+                let message = format!("macOS backend: {error:?}");
+                match error {
+                    MacBackendError::ReleaseFailed | MacBackendError::ThreadFailed => {
+                        StopError::ReleaseUnconfirmed(message)
+                    }
+                    _ => StopError::Unavailable(message),
+                }
+            }),
             #[cfg(target_os = "windows")]
-            Self::Windows(thread) => thread
-                .stop()
-                .map_err(|error| format!("Windows backend: {error:?}")),
+            Self::Windows(thread) => thread.stop_and_read_pause().map_err(|error| {
+                StopError::ReleaseUnconfirmed(format!("Windows backend: {error:?}"))
+            }),
         }
     }
 }
@@ -216,6 +242,19 @@ fn run() -> Result<(), String> {
     if options.help {
         print_help();
         return Ok(());
+    }
+    if let Some(command) = options.control {
+        let reply = keybridge_ipc::call_blocking(DEFAULT_ENDPOINT, &command)
+            .map_err(|e| format!("无法连接 KeyBridge 服务：{e}"))?;
+        println!(
+            "{}",
+            serde_json::to_string(&reply).map_err(|e| e.to_string())?
+        );
+        return if matches!(reply, Reply::Status(_)) {
+            Ok(())
+        } else {
+            Err("服务未完成请求".into())
+        };
     }
     let config_path = options.config.unwrap_or_else(default_config_path);
     if let Some(key) = options.explain_key {
@@ -264,118 +303,13 @@ fn run() -> Result<(), String> {
     keybridge_windows::enable_ctrl_c()
         .map_err(|error| format!("cannot enable Ctrl+C handling: {error}"))?;
 
-    let watcher = ConfigFileWatcher::start(&config_path)
-        .map_err(|error| format!("cannot start config watcher: {error:?}"))?;
-    let store = watcher.store();
-    let mut active_config = store.snapshot();
-    let mut config_health = ConfigHealth {
-        schema_version: active_config.schema_version,
-        profile: active_config.profile.clone(),
-        watcher_healthy: true,
-        last_reload_error: None,
-    };
-    let launch = |config: &keybridge_config::CompiledConfig| {
-        Service::start(config, options.caps_lock_via_f18)
-    };
-    let mut service = launch(&active_config)?;
-    println!(
-        "KeyBridge keyboard backend active, schema {}, profile {}, config {}",
-        active_config.schema_version,
-        active_config.profile,
-        config_path.display()
-    );
-    let initial_health = service.backend.health_snapshot(&config_health);
-    println!("{}", initial_health.format_line());
-    let mut last_health_key = initial_health.key;
-
-    while !STOP_REQUESTED.load(Ordering::Acquire) {
-        if service.backend.is_finished()
-            || service
-                .worker
-                .as_ref()
-                .is_some_and(actions::Worker::finished)
-        {
-            let detail = match service.stop() {
-                Ok(()) => "thread exited cleanly".to_owned(),
-                Err(error) => error,
-            };
-            return Err(format!("keyboard backend stopped unexpectedly: {detail}"));
-        }
-        let timeout = Duration::from_millis(250);
-        #[cfg(target_os = "macos")]
-        let timeout = {
-            let RunningBackend::Mac(thread) = &service.backend;
-            thread.wait_for_workspace(timeout)
-        };
-        match watcher.recv_status_timeout(timeout) {
-            Ok(WatchStatus::Reloaded { profile }) => {
-                let replacement = store.snapshot();
-                let previous = Arc::clone(&active_config);
-                if let Err(error) = service.stop() {
-                    eprintln!("previous keyboard backend stopped with an error: {error}");
-                }
-                match launch(&replacement) {
-                    Ok(restarted) => {
-                        service = restarted;
-                        active_config = replacement;
-                        config_health.schema_version = active_config.schema_version;
-                        config_health.profile = profile.clone();
-                        config_health.watcher_healthy = true;
-                        config_health.last_reload_error = None;
-                        println!("configuration applied, profile {profile}");
-                    }
-                    Err(error) => {
-                        eprintln!("new configuration backend failed: {error}");
-                        config_health.last_reload_error = Some(error);
-                        match launch(&previous) {
-                            Ok(recovered) => {
-                                service = recovered;
-                                active_config = previous;
-                                config_health.schema_version = active_config.schema_version;
-                                config_health.profile = active_config.profile.clone();
-                                eprintln!("restored previous profile {}", active_config.profile);
-                            }
-                            Err(recovery_error) => {
-                                return Err(format!(
-                                    "backend restart and rollback failed: {recovery_error}"
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(WatchStatus::ReloadRejected { message }) => {
-                config_health.last_reload_error = Some(message.clone());
-                eprintln!("configuration rejected, previous rules remain active: {message}");
-            }
-            Ok(WatchStatus::WatchError { message }) => {
-                config_health.watcher_healthy = false;
-                config_health.last_reload_error = Some(message.clone());
-                eprintln!("configuration watcher error: {message}");
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("configuration watcher stopped unexpectedly".into());
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let RunningBackend::Mac(thread) = &mut service.backend;
-            thread.sync_caps_lock()?;
-        }
-        let current_health = service.backend.health_snapshot(&config_health);
-        if current_health.key != last_health_key {
-            println!("{}", current_health.format_line());
-            last_health_key = current_health.key;
-        }
-    }
-
-    let final_health = service.backend.health_snapshot(&config_health);
-    service.stop()?;
-    println!("{}", final_health.format_line());
-    println!("KeyBridge stopped");
-    Ok(())
+    control::run(
+        &config_path,
+        options.caps_lock_via_f18,
+        options.start_paused,
+        DEFAULT_ENDPOINT,
+        &STOP_REQUESTED,
+    )
 }
 
 fn load_and_compile_config(config_path: &Path) -> Result<keybridge_config::CompiledConfig, String> {
@@ -448,9 +382,7 @@ fn run_diagnostics(config_path: &Path) -> Result<(), String> {
         println!("devices=UnsupportedByLlHook");
         println!("power_notifier=not_implemented");
         println!("event_tap=not_applicable");
-        println!(
-            "note=Windows backend uses WH_KEYBOARD_LL and has not yet been validated on real Windows hardware"
-        );
+        println!("note=WH_KEYBOARD_LL installation does not verify continued input delivery");
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -517,6 +449,8 @@ fn start_backend(
 }
 
 struct Options {
+    control: Option<Request>,
+    start_paused: bool,
     caps_lock_via_f18: bool,
     config: Option<PathBuf>,
     check_config: bool,
@@ -529,6 +463,8 @@ struct Options {
 
 fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
+        control: None,
+        start_paused: false,
         caps_lock_via_f18: false,
         config: None,
         check_config: false,
@@ -541,6 +477,17 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
     let mut arguments = arguments;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--start-paused" => options.start_paused = true,
+            "--status" | "--pause" | "--resume" => {
+                if options.control.is_some() {
+                    return Err("每次只允许一条控制命令".into());
+                }
+                options.control = Some(match argument.as_str() {
+                    "--status" => Request::GetStatus,
+                    "--pause" => Request::Pause,
+                    _ => Request::Resume,
+                });
+            }
             "--config" => {
                 let path = arguments
                     .next()
@@ -581,6 +528,21 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Options, S
             "--help" | "-h" => options.help = true,
             _ => return Err(format!("unknown argument {argument}")),
         }
+    }
+    if options.control.is_some()
+        && (options.config.is_some()
+            || options.caps_lock_via_f18
+            || options.start_paused
+            || options.explain_key.is_some()
+            || options.check_config
+            || options.diagnose)
+    {
+        return Err("控制命令不能与配置或启动参数一起使用".into());
+    }
+    if options.start_paused
+        && (options.explain_key.is_some() || options.check_config || options.diagnose)
+    {
+        return Err("--start-paused 只用于启动服务".into());
     }
     if !options.modifiers.is_empty() && options.explain_key.is_none() {
         return Err("--modifiers requires --explain-key".into());
@@ -627,6 +589,8 @@ fn print_help() {
          --check-config   Validate the file and exit\n\
          --diagnose       Probe configuration, permissions, devices, and backend readiness\n\
          --caps-lock-via-f18  macOS only: temporarily reserve F18 for Caps Lock rules\n\
+         --start-paused   Start without capturing input until --resume\n\
+         --status | --pause | --resume   Control the running service via local IPC\n\
          --help           Show this help"
     );
 }

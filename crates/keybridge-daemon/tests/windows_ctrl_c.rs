@@ -63,7 +63,7 @@ fn inherited_ctrl_c_ignore_still_allows_clean_shutdown() {
             child.kill().unwrap();
             break child.wait().unwrap();
         }
-        if !sent && fs::read_to_string(&log).is_ok_and(|s| s.contains("capture=Active")) {
+        if !sent && fs::read_to_string(&log).is_ok_and(|s| s.contains("capture=NotRequested")) {
             // 仅当控制台中只有启动器和目标服务时才允许广播。
             if unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) } == 2
                 && ids.contains(&process::id())
