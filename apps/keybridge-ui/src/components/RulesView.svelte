@@ -15,8 +15,10 @@
   } from "../lib/ruleHelpers";
   import { store } from "../lib/store.svelte";
   import type { ActionDocument, ConfigDocument, RuleDocument } from "../lib/types";
+  import KeyRecorderButton from "./KeyRecorderButton.svelte";
   import KeySelect from "./KeySelect.svelte";
   import ModifierChips from "./ModifierChips.svelte";
+  import VirtualKeyboard from "./VirtualKeyboard.svelte";
 
   const platform = $derived(store.capabilities?.platform ?? "macos");
   const doc = $derived(store.draftDocument);
@@ -24,10 +26,38 @@
   const commandNames = $derived(doc ? Object.keys(doc.commands).sort() : []);
   const layers = $derived(doc ? collectDefinedLayers(doc.rules) : []);
 
+  type PickTarget = "from" | "to" | "tap" | "hold" | null;
+
   let selectedIndex = $state(0);
   let filterLayer = $state<string>("all");
   let filterApp = $state<string>("all");
+  let filterKey = $state<number | null>(null);
   let searchQuery = $state("");
+  let showKeyboard = $state(true);
+  let pickTarget = $state<PickTarget>(null);
+
+  const layerScopedRules = $derived.by(() => {
+    if (!doc) return [];
+    return doc.rules.filter((rule) => {
+      if (filterLayer === "base" && rule.layer !== null) return false;
+      if (
+        filterLayer !== "all" &&
+        filterLayer !== "base" &&
+        rule.layer !== Number(filterLayer)
+      ) {
+        return false;
+      }
+      if (filterApp === "global" && rule.app !== null) return false;
+      if (
+        filterApp !== "all" &&
+        filterApp !== "global" &&
+        rule.app !== filterApp
+      ) {
+        return false;
+      }
+      return true;
+    });
+  });
 
   const filteredRules = $derived.by(() => {
     if (!doc) return [];
@@ -56,6 +86,12 @@
         ) {
           return false;
         }
+        if (filterKey !== null) {
+          const hitFrom = rule.from === filterKey;
+          const hitChord = rule.chord?.includes(filterKey) ?? false;
+          const hitSeq = rule.sequence?.includes(filterKey) ?? false;
+          if (!hitFrom && !hitChord && !hitSeq) return false;
+        }
         if (q) {
           const text = `#${number} ${rule.app ?? "全局"} ${summarizeRuleInput(rule)} ${summarizeAction(rule.action)}`.toLowerCase();
           if (!text.includes(q)) return false;
@@ -69,6 +105,40 @@
       ? doc.rules[selectedIndex]
       : null,
   );
+
+  const activeInputKeys = $derived.by((): number[] => {
+    if (!activeRule) return [];
+    if (activeRule.from !== null) return [activeRule.from];
+    if (activeRule.chord) return activeRule.chord;
+    if (activeRule.sequence) return activeRule.sequence;
+    return [];
+  });
+
+  const activeOutputKeys = $derived.by((): number[] => {
+    if (!activeRule) return [];
+    const a = activeRule.action;
+    if (a.type === "key" || a.type === "shortcut" || a.type === "on_release") {
+      return [a.to];
+    }
+    if (a.type === "tap_hold") return [a.tap, a.hold];
+    if (a.type === "tap_layer") return [a.tap];
+    return [];
+  });
+
+  const pickPrompt = $derived.by(() => {
+    switch (pickTarget) {
+      case "from":
+        return "请点击虚拟键盘上的按键以设置触发键 (from)";
+      case "to":
+        return "请点击虚拟键盘上的按键以设置目标输出键 (to)";
+      case "tap":
+        return "请点击虚拟键盘上的按键以设置短按输出键 (tap)";
+      case "hold":
+        return "请点击虚拟键盘上的按键以设置长按输出键 (hold)";
+      default:
+        return null;
+    }
+  });
 
   const activeInputMode = $derived<InputMode>(
     activeRule ? getInputMode(activeRule) : "from",
@@ -126,11 +196,11 @@
     });
   }
 
-  async function addRule() {
+  async function addRule(initialFrom?: number) {
     if (!doc) return;
     const nextIdx = doc.rules.length;
     await mutateDoc((draft) => {
-      const rule = createDefaultRule(63);
+      const rule = createDefaultRule(initialFrom ?? filterKey ?? 63);
       if (filterLayer !== "all" && filterLayer !== "base") {
         rule.layer = Number(filterLayer);
       }
@@ -140,6 +210,54 @@
       draft.rules.push(rule);
     });
     selectedIndex = nextIdx;
+  }
+
+  async function handleVirtualKeyClick(code: number) {
+    if (pickTarget && activeRule) {
+      const target = pickTarget;
+      pickTarget = null;
+      await mutateActiveRule((rule) => {
+        if (target === "from") {
+          rule.from = code;
+          rule.chord = null;
+          rule.sequence = null;
+          rule.timeout_ms = null;
+        } else if (
+          target === "to" &&
+          (rule.action.type === "key" ||
+            rule.action.type === "shortcut" ||
+            rule.action.type === "on_release")
+        ) {
+          rule.action.to = code;
+        } else if (
+          target === "tap" &&
+          (rule.action.type === "tap_hold" || rule.action.type === "tap_layer")
+        ) {
+          rule.action.tap = code;
+        } else if (target === "hold" && rule.action.type === "tap_hold") {
+          rule.action.hold = code;
+        }
+      });
+      return;
+    }
+
+    // 浏览模式：切换按键筛选，若命中规则自动选中首条
+    if (filterKey === code) {
+      filterKey = null;
+    } else {
+      filterKey = code;
+      if (doc) {
+        const hitIdx = doc.rules.findIndex(
+          (r) =>
+            r.from === code ||
+            (r.chord?.includes(code) ?? false) ||
+            (r.sequence?.includes(code) ?? false),
+        );
+        if (hitIdx >= 0) {
+          selectedIndex = hitIdx;
+        }
+      }
+    }
   }
 
   async function duplicateRule(index: number) {
@@ -215,8 +333,15 @@
     </div>
     <div class="head-actions">
       <button
+        class="btn btn-ghost"
+        onclick={() => (showKeyboard = !showKeyboard)}
+        disabled={!doc}
+      >
+        {showKeyboard ? "收起虚拟键盘" : "展开虚拟键盘"}
+      </button>
+      <button
         class="btn btn-primary"
-        onclick={addRule}
+        onclick={() => addRule()}
         disabled={!doc}
       >
         + 新建规则
@@ -259,6 +384,19 @@
           查看源码定位
         </button>
       </div>
+    {/if}
+
+    {#if showKeyboard}
+      <VirtualKeyboard
+        rules={layerScopedRules}
+        {platform}
+        selectedKey={filterKey}
+        {activeInputKeys}
+        {activeOutputKeys}
+        {pickPrompt}
+        onkeyclick={handleVirtualKeyClick}
+        oncancelpick={() => (pickTarget = null)}
+      />
     {/if}
 
     <section class="toolbar card">
@@ -316,10 +454,21 @@
       <section class="rule-list-pane">
         {#if filteredRules.length === 0}
           <div class="card empty-card">
-            <p class="muted">当前筛选条件下没有规则。</p>
-            <button class="btn btn-sm btn-primary" onclick={addRule}>
-              添加第一条规则
-            </button>
+            <p class="muted">
+              {filterKey !== null
+                ? `按键 ${formatKey(filterKey)} 在当前筛选下暂无规则。`
+                : "当前筛选条件下没有规则。"}
+            </p>
+            <div class="head-actions">
+              {#if filterKey !== null}
+                <button class="btn btn-sm btn-ghost" onclick={() => (filterKey = null)}>
+                  清除按键筛选
+                </button>
+              {/if}
+              <button class="btn btn-sm btn-primary" onclick={() => addRule(filterKey ?? undefined)}>
+                {filterKey !== null ? `为 ${formatKey(filterKey)} 新建规则` : "添加第一条规则"}
+              </button>
+            </div>
           </div>
         {:else}
           {#each filteredRules as item (item.index)}
@@ -540,6 +689,38 @@
                       rule.from = code;
                     })}
                 />
+                <div class="field-tools">
+                  <KeyRecorderButton
+                    mode="key"
+                    {platform}
+                    excludeModifiers={activeRule.modifiers.length > 0}
+                    label="录制单键"
+                    onrecord={(combo) =>
+                      mutateActiveRule((rule) => {
+                        rule.from = combo.key;
+                      })}
+                  />
+                  <KeyRecorderButton
+                    mode="combo"
+                    {platform}
+                    label="录制组合键"
+                    onrecord={(combo) =>
+                      mutateActiveRule((rule) => {
+                        rule.from = combo.key;
+                        rule.modifiers = combo.modifiers;
+                      })}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => {
+                      showKeyboard = true;
+                      pickTarget = "from";
+                    }}
+                  >
+                    从虚拟键盘点选
+                  </button>
+                </div>
               </div>
             {:else if activeInputMode === "chord" && activeRule.chord}
               <div class="field">
@@ -692,6 +873,29 @@
                       }
                     })}
                 />
+                <div class="field-tools">
+                  <KeyRecorderButton
+                    mode="key"
+                    {platform}
+                    label="录制目标键"
+                    onrecord={(combo) =>
+                      mutateActiveRule((rule) => {
+                        if (rule.action.type === "key" || rule.action.type === "on_release") {
+                          rule.action.to = combo.key;
+                        }
+                      })}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => {
+                      showKeyboard = true;
+                      pickTarget = "to";
+                    }}
+                  >
+                    从虚拟键盘点选
+                  </button>
+                </div>
               </div>
             {:else if activeRule.action.type === "shortcut"}
               <div class="field">
@@ -707,6 +911,32 @@
                       }
                     })}
                 />
+                <div class="field-tools">
+                  <KeyRecorderButton
+                    mode="combo"
+                    {platform}
+                    label="录制输出组合键"
+                    onrecord={(combo) =>
+                      mutateActiveRule((rule) => {
+                        if (rule.action.type === "shortcut") {
+                          rule.action.to = combo.key;
+                          if (combo.modifiers.length > 0) {
+                            rule.action.modifiers = combo.modifiers;
+                          }
+                        }
+                      })}
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => {
+                      showKeyboard = true;
+                      pickTarget = "to";
+                    }}
+                  >
+                    从虚拟键盘点选主键
+                  </button>
+                </div>
               </div>
               <div class="field">
                 <span class="field-label">输出修饰键（至少选 1 项）</span>
@@ -1176,6 +1406,14 @@
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
     font-size: 12px;
+  }
+
+  .field-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
   }
 
   @media (max-width: 980px) {

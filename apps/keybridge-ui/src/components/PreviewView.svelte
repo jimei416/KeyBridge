@@ -3,6 +3,7 @@
   import { formatKey, summarizeAction, summarizeRuleInput } from "../lib/hid";
   import { store } from "../lib/store.svelte";
   import type { PreviewResult, UiError } from "../lib/types";
+  import KeyRecorderButton from "./KeyRecorderButton.svelte";
   import KeySelect from "./KeySelect.svelte";
   import ModifierChips from "./ModifierChips.svelte";
 
@@ -76,6 +77,27 @@
           value={selectedKey}
           onchange={(code) => (selectedKey = code)}
         />
+        <div style="display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap;">
+          <KeyRecorderButton
+            mode="key"
+            {platform}
+            label="录制单键"
+            onrecord={(combo) => {
+              selectedKey = combo.key;
+              void runPreview();
+            }}
+          />
+          <KeyRecorderButton
+            mode="combo"
+            {platform}
+            label="录制组合键并预览"
+            onrecord={(combo) => {
+              selectedKey = combo.key;
+              selectedModifiers = combo.modifiers;
+              void runPreview();
+            }}
+          />
+        </div>
       </div>
 
       <div class="field">
