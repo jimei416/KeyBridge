@@ -1,6 +1,7 @@
 <script lang="ts">
   import { normalizeUiError, previewRule } from "../lib/api";
   import { formatKey, summarizeAction, summarizeRuleInput } from "../lib/hid";
+  import { prefs } from "../lib/prefs.svelte";
   import { store } from "../lib/store.svelte";
   import type { PreviewResult, UiError } from "../lib/types";
   import KeyRecorderButton from "./KeyRecorderButton.svelte";
@@ -90,6 +91,7 @@
           <KeyRecorderButton
             mode="combo"
             {platform}
+            preferPrimary={prefs.preferPrimaryOnRecord}
             label="录制组合键并预览"
             onrecord={(combo) => {
               selectedKey = combo.key;

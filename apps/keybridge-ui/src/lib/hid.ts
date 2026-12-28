@@ -4,6 +4,7 @@
  * 0x04..=0x31 | 0x33..=0x45 | 0x4a..=0x4b | 0x4d..=0x63 | 0xe0..=0xe7
  */
 
+import type { KeyboardLayoutId } from "./preferences";
 import type { ActionDocument, RuleDocument } from "./types";
 
 export interface HidKeyInfo {
@@ -197,101 +198,212 @@ export interface KeyboardKeySlot {
   spacer?: number; // right gap in units
 }
 
-/**
- * 标准 ANSI TKL 虚拟键盘布局（全部键码均受 v1 后端支持）。
- */
-export const ANSI_KEYBOARD_ROWS: KeyboardKeySlot[][] = [
-  [
-    { code: 41, label: "Esc", spacer: 0.5 },
-    { code: 58, label: "F1" },
-    { code: 59, label: "F2" },
-    { code: 60, label: "F3" },
-    { code: 61, label: "F4", spacer: 0.35 },
-    { code: 62, label: "F5" },
-    { code: 63, label: "F6" },
-    { code: 64, label: "F7" },
-    { code: 65, label: "F8", spacer: 0.35 },
-    { code: 66, label: "F9" },
-    { code: 67, label: "F10" },
-    { code: 68, label: "F11" },
-    { code: 69, label: "F12", spacer: 0.4 },
-    { code: 74, label: "Home" },
-    { code: 77, label: "End" },
-  ],
-  [
-    { code: 53, label: "`" },
-    { code: 30, label: "1" },
-    { code: 31, label: "2" },
-    { code: 32, label: "3" },
-    { code: 33, label: "4" },
-    { code: 34, label: "5" },
-    { code: 35, label: "6" },
-    { code: 36, label: "7" },
-    { code: 37, label: "8" },
-    { code: 38, label: "9" },
-    { code: 39, label: "0" },
-    { code: 45, label: "-" },
-    { code: 46, label: "=" },
-    { code: 42, label: "Backspace", width: 2, spacer: 0.4 },
-    { code: 75, label: "PgUp" },
-    { code: 78, label: "PgDn" },
-  ],
-  [
-    { code: 43, label: "Tab", width: 1.5 },
-    { code: 20, label: "Q" },
-    { code: 26, label: "W" },
-    { code: 8, label: "E" },
-    { code: 21, label: "R" },
-    { code: 23, label: "T" },
-    { code: 28, label: "Y" },
-    { code: 24, label: "U" },
-    { code: 12, label: "I" },
-    { code: 18, label: "O" },
-    { code: 19, label: "P" },
-    { code: 47, label: "[" },
-    { code: 48, label: "]" },
-    { code: 49, label: "\\", width: 1.5 },
-  ],
-  [
-    { code: 57, label: "Caps Lock", width: 1.75 },
-    { code: 4, label: "A" },
-    { code: 22, label: "S" },
-    { code: 7, label: "D" },
-    { code: 9, label: "F" },
-    { code: 10, label: "G" },
-    { code: 11, label: "H" },
-    { code: 13, label: "J" },
-    { code: 14, label: "K" },
-    { code: 15, label: "L" },
-    { code: 51, label: ";" },
-    { code: 52, label: "'" },
-    { code: 40, label: "Enter", width: 2.25 },
-  ],
-  [
-    { code: 225, label: "LShift", width: 2.25 },
-    { code: 29, label: "Z" },
-    { code: 27, label: "X" },
-    { code: 6, label: "C" },
-    { code: 25, label: "V" },
-    { code: 5, label: "B" },
-    { code: 17, label: "N" },
-    { code: 16, label: "M" },
-    { code: 54, label: "," },
-    { code: 55, label: "." },
-    { code: 56, label: "/" },
-    { code: 229, label: "RShift", width: 1.75, spacer: 0.4 },
-    { code: 82, label: "↑" },
-  ],
-  [
-    { code: 224, label: "LCtrl", width: 1.25 },
-    { code: 226, label: "LAlt", width: 1.25 },
-    { code: 227, label: "LMeta", width: 1.25 },
-    { code: 44, label: "Space", width: 6.25 },
-    { code: 231, label: "RMeta", width: 1.25 },
-    { code: 230, label: "RAlt", width: 1.25 },
-    { code: 228, label: "RCtrl", width: 1.25, spacer: 0.4 },
-    { code: 80, label: "←" },
-    { code: 81, label: "↓" },
-    { code: 79, label: "→" },
-  ],
+function bottomModifierRow(platform: string, hasRightCluster: boolean): KeyboardKeySlot[] {
+  const isWin = platform === "windows";
+  const leftMods: KeyboardKeySlot[] = isWin
+    ? [
+        { code: 224, label: "Ctrl", width: 1.25 },
+        { code: 227, label: "Win", width: 1.25 },
+        { code: 226, label: "Alt", width: 1.25 },
+      ]
+    : [
+        { code: 224, label: "Ctrl", width: 1.25 },
+        { code: 226, label: "Opt", width: 1.25 },
+        { code: 227, label: "Cmd", width: 1.25 },
+      ];
+
+  const rightMods: KeyboardKeySlot[] = isWin
+    ? [
+        { code: 230, label: "Alt", width: 1.25 },
+        { code: 231, label: "Win", width: 1.25 },
+        { code: 228, label: "Ctrl", width: 1.25, spacer: hasRightCluster ? 0.35 : 0 },
+      ]
+    : [
+        { code: 231, label: "Cmd", width: 1.25 },
+        { code: 230, label: "Opt", width: 1.25 },
+        { code: 228, label: "Ctrl", width: 1.25, spacer: hasRightCluster ? 0.35 : 0 },
+      ];
+
+  return [...leftMods, { code: 44, label: "Space", width: 6.25 }, ...rightMods];
+}
+
+const NUMBER_ROW_CORE: KeyboardKeySlot[] = [
+  { code: 53, label: "`" },
+  { code: 30, label: "1" },
+  { code: 31, label: "2" },
+  { code: 32, label: "3" },
+  { code: 33, label: "4" },
+  { code: 34, label: "5" },
+  { code: 35, label: "6" },
+  { code: 36, label: "7" },
+  { code: 37, label: "8" },
+  { code: 38, label: "9" },
+  { code: 39, label: "0" },
+  { code: 45, label: "-" },
+  { code: 46, label: "=" },
 ];
+
+const QWERTY_ROW_CORE: KeyboardKeySlot[] = [
+  { code: 43, label: "Tab", width: 1.5 },
+  { code: 20, label: "Q" },
+  { code: 26, label: "W" },
+  { code: 8, label: "E" },
+  { code: 21, label: "R" },
+  { code: 23, label: "T" },
+  { code: 28, label: "Y" },
+  { code: 24, label: "U" },
+  { code: 12, label: "I" },
+  { code: 18, label: "O" },
+  { code: 19, label: "P" },
+  { code: 47, label: "[" },
+  { code: 48, label: "]" },
+];
+
+const HOME_ROW_CORE: KeyboardKeySlot[] = [
+  { code: 57, label: "Caps", width: 1.75 },
+  { code: 4, label: "A" },
+  { code: 22, label: "S" },
+  { code: 7, label: "D" },
+  { code: 9, label: "F" },
+  { code: 10, label: "G" },
+  { code: 11, label: "H" },
+  { code: 13, label: "J" },
+  { code: 14, label: "K" },
+  { code: 15, label: "L" },
+  { code: 51, label: ";" },
+  { code: 52, label: "'" },
+];
+
+const SHIFT_ROW_CORE: KeyboardKeySlot[] = [
+  { code: 225, label: "LShift", width: 2.25 },
+  { code: 29, label: "Z" },
+  { code: 27, label: "X" },
+  { code: 6, label: "C" },
+  { code: 25, label: "V" },
+  { code: 5, label: "B" },
+  { code: 17, label: "N" },
+  { code: 16, label: "M" },
+  { code: 54, label: "," },
+  { code: 55, label: "." },
+  { code: 56, label: "/" },
+];
+
+const FUNCTION_ROW_TKL: KeyboardKeySlot[] = [
+  { code: 41, label: "Esc", spacer: 0.45 },
+  { code: 58, label: "F1" },
+  { code: 59, label: "F2" },
+  { code: 60, label: "F3" },
+  { code: 61, label: "F4", spacer: 0.3 },
+  { code: 62, label: "F5" },
+  { code: 63, label: "F6" },
+  { code: 64, label: "F7" },
+  { code: 65, label: "F8", spacer: 0.3 },
+  { code: 66, label: "F9" },
+  { code: 67, label: "F10" },
+  { code: 68, label: "F11" },
+  { code: 69, label: "F12", spacer: 0.35 },
+  { code: 74, label: "Home" },
+  { code: 77, label: "End" },
+];
+
+/**
+ * 按用户选择的键数配列与当前平台返回虚拟键盘布局（全部键码均受 v1 后端支持）。
+ */
+export function getKeyboardLayoutRows(
+  layout: KeyboardLayoutId,
+  platform: string,
+): KeyboardKeySlot[][] {
+  if (layout === "compact60") {
+    return [
+      [
+        { code: 41, label: "Esc" },
+        ...NUMBER_ROW_CORE.slice(1),
+        { code: 42, label: "Bksp", width: 2 },
+      ],
+      [...QWERTY_ROW_CORE, { code: 49, label: "\\", width: 1.5 }],
+      [...HOME_ROW_CORE, { code: 40, label: "Enter", width: 2.25 }],
+      [...SHIFT_ROW_CORE, { code: 229, label: "RShift", width: 2.75 }],
+      bottomModifierRow(platform, false),
+    ];
+  }
+
+  if (layout === "full") {
+    return [
+      [
+        ...FUNCTION_ROW_TKL.slice(0, -1),
+        { code: 77, label: "End", spacer: 0.35 },
+        { code: 83, label: "Num" },
+        { code: 84, label: "NP/" },
+        { code: 85, label: "NP*" },
+        { code: 86, label: "NP-" },
+      ],
+      [
+        ...NUMBER_ROW_CORE,
+        { code: 42, label: "Backspace", width: 2, spacer: 0.35 },
+        { code: 75, label: "PgUp" },
+        { code: 78, label: "PgDn", spacer: 0.35 },
+        { code: 95, label: "NP7" },
+        { code: 96, label: "NP8" },
+        { code: 97, label: "NP9" },
+        { code: 87, label: "NP+" },
+      ],
+      [
+        ...QWERTY_ROW_CORE,
+        { code: 49, label: "\\", width: 1.5, spacer: 2.7 },
+        { code: 92, label: "NP4" },
+        { code: 93, label: "NP5" },
+        { code: 94, label: "NP6" },
+        { code: 88, label: "NPEnt" },
+      ],
+      [
+        ...HOME_ROW_CORE,
+        { code: 40, label: "Enter", width: 2.25, spacer: 2.7 },
+        { code: 89, label: "NP1" },
+        { code: 90, label: "NP2" },
+        { code: 91, label: "NP3" },
+        { code: 99, label: "NP." },
+      ],
+      [
+        ...SHIFT_ROW_CORE,
+        { code: 229, label: "RShift", width: 1.75, spacer: 0.35 },
+        { code: 82, label: "↑", spacer: 1.65 },
+        { code: 98, label: "NP0", width: 2.1 },
+      ],
+      [
+        ...bottomModifierRow(platform, true),
+        { code: 80, label: "←" },
+        { code: 81, label: "↓" },
+        { code: 79, label: "→" },
+      ],
+    ];
+  }
+
+  // Standard TKL
+  return [
+    FUNCTION_ROW_TKL,
+    [
+      ...NUMBER_ROW_CORE,
+      { code: 42, label: "Backspace", width: 2, spacer: 0.35 },
+      { code: 75, label: "PgUp" },
+      { code: 78, label: "PgDn" },
+    ],
+    [...QWERTY_ROW_CORE, { code: 49, label: "\\", width: 1.5 }],
+    [...HOME_ROW_CORE, { code: 40, label: "Enter", width: 2.25 }],
+    [
+      ...SHIFT_ROW_CORE,
+      { code: 229, label: "RShift", width: 1.75, spacer: 0.35 },
+      { code: 82, label: "↑" },
+    ],
+    [
+      ...bottomModifierRow(platform, true),
+      { code: 80, label: "←" },
+      { code: 81, label: "↓" },
+      { code: 79, label: "→" },
+    ],
+  ];
+}
+
+export const ANSI_KEYBOARD_ROWS: KeyboardKeySlot[][] = getKeyboardLayoutRows(
+  "tkl",
+  "macos",
+);

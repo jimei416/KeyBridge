@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import AppsCommandsView from "./components/AppsCommandsView.svelte";
+  import Icon, { type IconName } from "./components/Icon.svelte";
   import OverviewView from "./components/OverviewView.svelte";
   import PreviewView from "./components/PreviewView.svelte";
   import RulesView from "./components/RulesView.svelte";
@@ -10,14 +11,15 @@
     shortRevision,
     shouldUseResumeAction,
   } from "./lib/format";
+  import { prefs } from "./lib/prefs.svelte";
   import { store, type NavTab } from "./lib/store.svelte";
 
-  const navItems: { id: NavTab; label: string; hint: string }[] = [
-    { id: "overview", label: "概览与控制", hint: "状态 / 权限 / 能力" },
-    { id: "rules", label: "规则配置", hint: "可视化卡片与键位" },
-    { id: "apps", label: "应用与命令", hint: "App Alias / 外部程序" },
-    { id: "source", label: "TOML 源码", hint: "双向编辑与冲突对比" },
-    { id: "preview", label: "规则预览", hint: "基础层命中测试" },
+  const navItems: { id: NavTab; label: string; icon: IconName }[] = [
+    { id: "overview", label: "概览与控制", icon: "dashboard" },
+    { id: "rules", label: "规则配置", icon: "keyboard" },
+    { id: "apps", label: "应用与命令", icon: "apps" },
+    { id: "source", label: "TOML 源码", icon: "code" },
+    { id: "preview", label: "规则预览", icon: "search" },
   ];
 
   const captureBadge = $derived(
@@ -44,11 +46,27 @@
     store.activeTab = tab;
   }
 
+  function cycleTheme() {
+    const order = ["light", "dark", "system"] as const;
+    const next = order[(order.indexOf(prefs.theme) + 1) % order.length];
+    prefs.setTheme(next);
+  }
+
+  const themeLabel = $derived(
+    prefs.theme === "light"
+      ? "正常模式"
+      : prefs.theme === "dark"
+        ? "暗色模式"
+        : "跟随系统",
+  );
+
   onMount(() => {
+    prefs.init();
     void store.start();
   });
 
   onDestroy(() => {
+    prefs.destroy();
     store.stop();
   });
 </script>
@@ -59,7 +77,7 @@
       <div class="brand-mark">KB</div>
       <div>
         <div class="brand-name">KeyBridge</div>
-        <div class="brand-ver">Schema v1 · 键盘配置端</div>
+        <div class="brand-ver">Schema v1</div>
       </div>
     </div>
 
@@ -69,8 +87,8 @@
           class={["nav-item", { active: store.activeTab === item.id }]}
           onclick={() => selectTab(item.id)}
         >
-          <span class="nav-label">{item.label}</span>
-          <span class="nav-hint">{item.hint}</span>
+          <Icon name={item.icon} size={16} />
+          <span class="nav-item-text">{item.label}</span>
           {#if item.id === "source" && (store.conflictDetected || store.diskDiverged)}
             <span class="nav-dot dot-warn" title="存在冲突或磁盘差异"></span>
           {:else if item.id === "rules" && store.draftDocument}
@@ -80,16 +98,18 @@
       {/each}
     </nav>
 
-    <div class="sidebar-foot">
-      <div class="conn-indicator">
-        <span class={["dot", store.connected ? "dot-ok" : "dot-danger"]}></span>
-        <span>{store.connected ? `已连接 (${store.endpoint})` : "未连接后台服务"}</span>
-      </div>
-      {#if store.status}
-        <div class="foot-meta mono">
-          rev {shortRevision(store.activeRevision)}
+    <div class="sidebar-bottom">
+      <div class="sidebar-foot">
+        <div class="conn-indicator">
+          <span class={["dot", store.connected ? "dot-ok" : "dot-danger"]}></span>
+          <span>{store.connected ? `已连接 (${store.endpoint})` : "未连接后台服务"}</span>
         </div>
-      {/if}
+        {#if store.status}
+          <div class="foot-meta mono">
+            rev {shortRevision(store.activeRevision)}
+          </div>
+        {/if}
+      </div>
     </div>
   </aside>
 
@@ -114,17 +134,36 @@
       </div>
 
       <div class="topbar-right">
+        <button
+          class="btn btn-sm btn-ghost"
+          title="切换外观主题（正常 / 暗色 / 跟随系统）"
+          onclick={cycleTheme}
+        >
+          <Icon
+            name={prefs.theme === "light"
+              ? "sun"
+              : prefs.theme === "dark"
+                ? "moon"
+                : "monitor"}
+            size={14}
+          />
+          <span>{themeLabel}</span>
+        </button>
+
         {#if store.status}
           <button
             class="btn btn-sm {useResumeBtn ? 'btn-success' : 'btn-warn'}"
             onclick={() => store.togglePause()}
             disabled={!store.canPauseOrResume}
           >
-            {store.status.paused
-              ? "恢复映射"
-              : useResumeBtn
-                ? "重试启动"
-                : "暂停映射"}
+            <Icon name={useResumeBtn ? "play" : "pause"} size={13} />
+            <span>
+              {store.status.paused
+                ? "恢复映射"
+                : useResumeBtn
+                  ? "重试启动"
+                  : "暂停映射"}
+            </span>
           </button>
         {/if}
 

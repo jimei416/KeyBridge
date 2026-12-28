@@ -4,6 +4,7 @@ import {
   HID_KEYS,
   domCodeToHid,
   formatKey,
+  getKeyboardLayoutRows,
   isSupportedV1KeyCode,
   summarizeAction,
   summarizeRuleInput,
@@ -21,12 +22,28 @@ describe("HID key table matches keybridge-config v1 bounds", () => {
     expect(isSupportedV1KeyCode(0x4c)).toBe(false);
   });
 
-  it("ensures every virtual keyboard key is supported by v1 backend", () => {
-    for (const row of ANSI_KEYBOARD_ROWS) {
-      for (const slot of row) {
-        expect(isSupportedV1KeyCode(slot.code)).toBe(true);
+  it("ensures every virtual keyboard layout key is supported and unique", () => {
+    for (const layout of ["compact60", "tkl", "full"] as const) {
+      for (const platform of ["macos", "windows"]) {
+        const rows = getKeyboardLayoutRows(layout, platform);
+        const seen = new Set<number>();
+        for (const row of rows) {
+          for (const slot of row) {
+            expect(isSupportedV1KeyCode(slot.code)).toBe(true);
+            expect(seen.has(slot.code)).toBe(false);
+            seen.add(slot.code);
+          }
+        }
       }
     }
+    expect(ANSI_KEYBOARD_ROWS.length).toBeGreaterThan(0);
+    // macOS vs Windows bottom modifier order differs
+    const macBottom = getKeyboardLayoutRows("tkl", "macos").at(-1)!;
+    const winBottom = getKeyboardLayoutRows("tkl", "windows").at(-1)!;
+    expect(macBottom[1].code).toBe(226); // Opt
+    expect(macBottom[2].code).toBe(227); // Cmd
+    expect(winBottom[1].code).toBe(227); // Win
+    expect(winBottom[2].code).toBe(226); // Alt
   });
 
   it("maps DOM KeyboardEvent.code to expected HID usages", () => {

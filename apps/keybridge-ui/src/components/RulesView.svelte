@@ -13,6 +13,7 @@
     switchRuleInputMode,
     type InputMode,
   } from "../lib/ruleHelpers";
+  import { prefs } from "../lib/prefs.svelte";
   import { store } from "../lib/store.svelte";
   import type { ActionDocument, ConfigDocument, RuleDocument } from "../lib/types";
   import KeyRecorderButton from "./KeyRecorderButton.svelte";
@@ -33,7 +34,6 @@
   let filterApp = $state<string>("all");
   let filterKey = $state<number | null>(null);
   let searchQuery = $state("");
-  let showKeyboard = $state(true);
   let pickTarget = $state<PickTarget>(null);
 
   const layerScopedRules = $derived.by(() => {
@@ -334,10 +334,10 @@
     <div class="head-actions">
       <button
         class="btn btn-ghost"
-        onclick={() => (showKeyboard = !showKeyboard)}
+        onclick={() => prefs.setShowVirtualKeyboard(!prefs.showVirtualKeyboard)}
         disabled={!doc}
       >
-        {showKeyboard ? "收起虚拟键盘" : "展开虚拟键盘"}
+        {prefs.showVirtualKeyboard ? "收起虚拟键盘" : "展开虚拟键盘"}
       </button>
       <button
         class="btn btn-primary"
@@ -386,7 +386,7 @@
       </div>
     {/if}
 
-    {#if showKeyboard}
+    {#if prefs.showVirtualKeyboard}
       <VirtualKeyboard
         rules={layerScopedRules}
         {platform}
@@ -703,6 +703,7 @@
                   <KeyRecorderButton
                     mode="combo"
                     {platform}
+                    preferPrimary={prefs.preferPrimaryOnRecord}
                     label="录制组合键"
                     onrecord={(combo) =>
                       mutateActiveRule((rule) => {
@@ -714,7 +715,7 @@
                     type="button"
                     class="btn btn-sm btn-ghost"
                     onclick={() => {
-                      showKeyboard = true;
+                      prefs.setShowVirtualKeyboard(true);
                       pickTarget = "from";
                     }}
                   >
@@ -889,7 +890,7 @@
                     type="button"
                     class="btn btn-sm btn-ghost"
                     onclick={() => {
-                      showKeyboard = true;
+                      prefs.setShowVirtualKeyboard(true);
                       pickTarget = "to";
                     }}
                   >
@@ -915,6 +916,7 @@
                   <KeyRecorderButton
                     mode="combo"
                     {platform}
+                    preferPrimary={prefs.preferPrimaryOnRecord}
                     label="录制输出组合键"
                     onrecord={(combo) =>
                       mutateActiveRule((rule) => {
@@ -930,7 +932,7 @@
                     type="button"
                     class="btn btn-sm btn-ghost"
                     onclick={() => {
-                      showKeyboard = true;
+                      prefs.setShowVirtualKeyboard(true);
                       pickTarget = "to";
                     }}
                   >
