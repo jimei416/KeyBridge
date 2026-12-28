@@ -10,14 +10,14 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 - macOS 会话级 `CGEventTap` 键盘后端（含显式生命周期状态机、有界退避恢复、RAII Tap/RunLoop/定时器清理、IOKit 睡眠/唤醒通知、`IOHIDManager` 键盘枚举与拔出安全释放、无弹窗权限预检），以及 Windows `WH_KEYBOARD_LL` 与 `SendInput` 键盘后端。
 - App Alias、应用专属规则、显式优先级和基础层离线查询。前台观察器按需启用。macOS 27.2.1 已验证切入和切出测试应用时的规则匹配，Windows 11 已验证两个普通权限进程之间的前台规则切换。
 - Unicode 文本片段、按平台配置的外部程序和参数。动作通过有界队列在后台执行，目标应用和输入法兼容性待实测。
-- TOML schema v1 校验、原生文件变化监听、原子快照替换和配置错误回滚。
-- 前台运行的 `keybridge-daemon` 命令行服务，支持 `--diagnose` 环境诊断、结构化健康状态输出（仅在离散状态变更时打印）；配置变化后会重启后端并在启动失败时尝试恢复旧配置。
+- TOML schema v1 双向编辑、字段和行列诊断、版本冲突检查、同目录原子保存及原生文件监听。
+- 前台运行的 `keybridge-daemon` 支持环境诊断和本机 IPC。客户端可查询状态、权限和能力，读取、校验和应用配置，预览规则，暂停或恢复映射，订阅健康和配置变更。
 
 ### 当前限制
 
 - 只有键盘路径，鼠标按键、滚轮和拖拽映射尚未实现。
 - 没有 Tauri 配置界面、托盘、登录自启、权限引导、游戏退避、窗口标题或窗口类名匹配。
-- Windows 已验证服务启停、配置重载和实体键盘映射。按住键时强制退出或睡眠后的释放行为仍待验证。macOS 正式签名身份、LaunchAgent 登录启动、运行时权限撤销、带按住键的物理睡眠/唤醒与热插拔以及长时间稳态 RSS/CPU 仍尚未实机验收。
+- Windows 已验证原有服务启停、配置重载和实体键盘映射。新增的命名管道和运行控制仅通过 Windows GNU 交叉检查，仍需原生验收。按住键时强制退出或睡眠后的释放行为仍待验证。macOS 正式签名身份、LaunchAgent 登录启动、运行时权限撤销、带按住键的物理睡眠/唤醒与热插拔以及长时间稳态 RSS/CPU 尚未实机验收。
 - Windows 低级 Hook 不提供物理键盘设备句柄，当前不能按多把物理键盘区分规则。
 
 架构方案包含更大的后续目标。上面列出的限制应视为当前实现边界。
@@ -49,7 +49,25 @@ Windows 或 macOS 普通键配置使用以下启动方式。在 macOS 上省略�
 cargo run -p keybridge-daemon -- --config examples/minimal-config.toml
 ```
 
-示例规则将 Caps Lock 短按映射为 Escape，长按映射为 Left Control。按 `Ctrl+Alt+Shift+Escape` 会暂停映射并透传键盘输入。重新启动服务或保存有效配置可以恢复映射。按 `Ctrl+C` 退出服务。服务目前以前台进程运行，尚未安装为后台登录服务。
+示例规则将 Caps Lock 短按映射为 Escape，长按映射为 Left Control。按 `Ctrl+Alt+Shift+Escape` 可紧急暂停映射并透传键盘输入。**保存配置会保留暂停状态**。在服务终端按 `Ctrl+C` 可正常退出。
+
+### 控制正在运行的服务
+
+每个用户同时运行一个服务。可在启动命令中加 `--start-paused`，先加载配置并开启本机控制，暂不捕获输入。启动时需要可读取、校验通过的配置文件。服务运行后，在另一个终端分别执行以下命令。
+
+```sh
+cargo run -p keybridge-daemon -- --status
+cargo run -p keybridge-daemon -- --pause
+cargo run -p keybridge-daemon -- --resume
+```
+
+这些命令返回 JSON，只连接已启动的服务，不接受 `--config`。`--pause` 会停止键盘后端并尝试释放已输出的按键。`--resume` 使用当前生效的配置恢复，也可在补齐权限后重试。暂停仅对当前进程有效。
+
+- `capture=NotRequested` 表示当前平台没有需要捕获的规则。`Unavailable` 表示后端不可用，此时仍可查询状态和编辑配置。
+- `ReleaseFailed` 表示停止时无法确认按键已释放。服务会阻止恢复和配置切换。请检查按键状态并正常退出服务，排查后再启动。
+- 无效配置不会替换运行中的规则。若保存成功但新后端启动失败，服务会尝试重启旧后端，并报告 `reload_error=backend_switch_failed`。磁盘保留新文件，重启前请检查它。
+
+本机 IPC 信任同一操作系统用户下的客户端，允许读取和修改当前配置，包括文本和命令动作。协议、版本冲突处理和测试范围见[架构文档](docs/04-architecture-proposal-codex-v1.md#23-本机-ipc)。
 
 ## 跨平台组合键
 
@@ -201,7 +219,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p keybridge-daemon -- --config examples/windows-notepad.toml
 ```
 
-等终端显示 `capture=Active` 后切到空白页，依次执行以下操作。
+等终端显示 `capture=HookInstalledUnverified` 后切到空白页，依次执行以下操作。此状态仅表示 Hook 已安装，仍需用实际按键确认事件送达。
 
 | 实体键盘操作 | 预期结果 |
 | --- | --- |
