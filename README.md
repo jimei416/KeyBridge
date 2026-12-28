@@ -12,11 +12,13 @@ KeyBridge 是一个面向 macOS 和 Windows 的开源键盘与鼠标重映射项
 - Unicode 文本片段、按平台配置的外部程序和参数。动作通过有界队列在后台执行，目标应用和输入法兼容性待实测。
 - TOML schema v1 双向编辑、字段和行列诊断、版本冲突检查、同目录原子保存及原生文件监听。
 - 前台运行的 `keybridge-daemon` 支持环境诊断和本机 IPC。客户端可查询状态、权限和能力，读取、校验和应用配置，预览规则，暂停或恢复映射，订阅健康和配置变更。
+- `apps/keybridge-ui`（Tauri v2 + TypeScript + Svelte 5）桌面配置端：通过本机 IPC 展示服务状态、权限预检、平台能力矩阵与离散事件流；支持一键暂停/恢复、卡片式规则/应用别名/外部命令编辑（经 `ConfigDocument::edit_toml` 无损写回 TOML 源码并保留注释）、源码视图行列诊断定位、版本冲突对比与保留草稿、基础层规则命中预览，以及交互式 ANSI 虚拟键盘与物理按键组合录制器。
 
 ### 当前限制
 
-- 只有键盘路径，鼠标按键、滚轮和拖拽映射尚未实现。
-- 没有 Tauri 配置界面、托盘、登录自启、权限引导、游戏退避、窗口标题或窗口类名匹配。
+- 只有键盘路径，鼠标按键、滚轮和拖拽映射尚未实现；UI 按 `GetCapabilities` 如实标注未支持项。
+- 尚未实现系统托盘、登录自启、逐键事件监视器流、外部快捷键冲突扫描、游戏退避、窗口标题或窗口类名匹配。
+- `keybridge-ui` 已在 macOS 完成前端单测/类型检查/构建、Rust IPC 桥接单测及桌面二进制编译，实际 GUI 窗口交互、Windows 原生构建及安装包签名分发尚待实机验收。
 - Windows 已验证原有服务启停、配置重载和实体键盘映射。新增的命名管道和运行控制仅通过 Windows GNU 交叉检查，仍需原生验收。按住键时强制退出或睡眠后的释放行为仍待验证。macOS 正式签名身份、LaunchAgent 登录启动、运行时权限撤销、带按住键的物理睡眠/唤醒与热插拔以及长时间稳态 RSS/CPU 尚未实机验收。
 - Windows 低级 Hook 不提供物理键盘设备句柄，当前不能按多把物理键盘区分规则。
 
@@ -68,6 +70,25 @@ cargo run -p keybridge-daemon -- --resume
 - 无效配置不会替换运行中的规则。若保存成功但新后端启动失败，服务会尝试重启旧后端，并报告 `reload_error=backend_switch_failed`。磁盘保留新文件，重启前请检查它。
 
 本机 IPC 信任同一操作系统用户下的客户端，允许读取和修改当前配置，包括文本和命令动作。协议、版本冲突处理和测试范围见[架构文档](docs/04-architecture-proposal-codex-v1.md#23-本机-ipc)。
+
+### 启动桌面配置界面（Tauri UI）
+
+配置界面按需启动，关闭窗口即退出 WebView，不常驻后台。需先在一个终端运行 `keybridge-daemon`（可加 `--start-paused`），然后在 `apps/keybridge-ui` 目录启动配置端：
+
+```sh
+cd apps/keybridge-ui
+pnpm install
+pnpm tauri dev
+```
+
+也可运行前端单测与静态检查：
+
+```sh
+cd apps/keybridge-ui
+pnpm test && pnpm check && pnpm build
+```
+
+如需连接非默认本机 IPC 端点，可设置环境变量 `KEYBRIDGE_IPC_ENDPOINT`（仅允许字母、数字与 `-`，最多 48 字节）。
 
 ## 跨平台组合键
 

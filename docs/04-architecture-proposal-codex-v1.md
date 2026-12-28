@@ -64,7 +64,7 @@
 | `keybridge-macos` | Quartz 事件 tap、IOHID 设备发现、系统权限和输出 |
 | `keybridge-linux` | 后续版本的 X11 与 evdev/uinput 适配，不属于首版 |
 | `keybridge-daemon` | 服务生命周期、IPC 请求处理、配置切换和日志，托盘待实现 |
-| `keybridge-ui` | 计划中的 Tauri 配置端，负责编辑和可视化，不直接持有输入设备 |
+| `keybridge-ui` | `apps/keybridge-ui` 中的 Tauri v2 + Svelte 5 配置端，通过本机 IPC 负责状态控制、双向编辑、虚拟键盘和规则预览，不直接持有输入设备 |
 
 ### 2.3 本机 IPC
 
@@ -254,11 +254,12 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 
 ### 7.1 Tauri 前端
 
-Tauri 窗口和托盘尚未实现。配置端可先订阅事件，再调用 `GetStatus` 和 `GetConfig` 读取快照。断线重连或收到 `Dropped` 后重新读取。编辑已有文件使用 `ConfigDocument::edit_toml` 在原文上修改并复核结构，新文件可用 `to_toml` 导出。应用时提交编辑基准对应的磁盘版本。遇到 `conflict` 或磁盘与生效版本分离时，展示差异并保留用户草稿，避免盲目重试。
+`apps/keybridge-ui` 已实现 Tauri v2 + TypeScript + Svelte 5 配置窗口（托盘与开机自启尚未实现）。窗口关闭即退出前端进程，不保留后台 WebView。配置端先订阅 `SubscribeEvents` 离散状态事件，再调用 `GetStatus`、`GetCapabilities`、`GetPermissions` 和 `GetConfig` 读取快照；断线重连或收到 `Dropped` 后自动重读快照，并在存在未保存草稿时保留用户草稿不静默覆盖。
 
-建议 TypeScript + Svelte，使用 Rust command/IPC 作为唯一数据接口。前端只负责展示、编辑和事件订阅。虚拟键盘、鼠标按键图、组合录制器、应用选择器、配置源码视图基于同一份带来源信息的配置 AST。
-
-卡片模式编辑模型对象，源码视图编辑 TOML。每次保存通过服务端 validator 后生成新快照。两种视图切换前检测未保存变更，不静默覆盖。字段错误定位到 TOML 行列和 UI 控件。无法由卡片模式表示的合法高级表达式在卡片模式中显示只读摘要，不删改源码。
+- Rust 侧（`apps/keybridge-ui/src-tauri`）封装 `keybridge-ipc` 异步调用、有界退避重连订阅，以及基于 `keybridge-config` 的纯内存 `validate_toml` / `ConfigDocument::edit_toml` 双向编辑命令；支持通过 `KEYBRIDGE_IPC_ENDPOINT` 指定本机端点。
+- 前端包含 5 个视图：概览与控制（服务/捕获/电源/设备/监听健康、权限预检、平台能力矩阵、一键暂停/恢复或失败重试、离散事件流）、规则配置（交互式 ANSI 虚拟键盘、物理按键/组合键录制、全部 schema v1 规则卡片编辑）、应用与命令管理（`[apps]` / `[commands]`）、TOML 源码视图（带行号、错误行高亮定位、版本冲突/磁盘分离双栏对照与显式解决动作）以及基础层规则预览（`PreviewRule`，支持切换服务快照或未保存草稿）。
+- 卡片模式与源码视图共用同一份草稿源码；源码存在语法或结构错误时禁止静默切回卡片覆盖。当前鼠标配置 UI 随阶段 3 后端暂未实现，界面依据 `GetCapabilities` 如实标注。
+- 本机 macOS 已通过前端 Vitest（13 项）、`svelte-check`、`vite build`、Rust 桥接单测（含本地 IPC 往返与注释保留无损编辑）及 `keybridge-ui` 二进制编译。交互式窗口实机体验、Windows 原生 Tauri 构建与打包签名仍待验收。
 
 ### 7.2 事件监视器
 
