@@ -7,7 +7,10 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod editor;
 pub use actions::{CommandTargets, OutputAction, Program};
+use editor::Location;
+pub use editor::{Diagnostic, SaveError, revision, save_atomic, validate_toml};
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -27,11 +30,13 @@ use keybridge_engine::{
 };
 use keybridge_model::{DeviceId, KeyCode};
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
 pub struct CompiledConfig {
+    /// 由 compile_toml 生成的快照保留与引擎一致的源码，不能用稍后重新读取的文件替代。
+    pub source: Option<Arc<str>>,
     pub schema_version: u32,
     pub profile: String,
     pub engine: Engine,
@@ -388,7 +393,7 @@ impl std::fmt::Display for ConfigError {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigDocument {
     pub schema_version: u32,
@@ -401,7 +406,7 @@ pub struct ConfigDocument {
     pub rules: Vec<RuleDocument>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AppAlias {
     #[serde(default)]
@@ -441,7 +446,7 @@ impl AppAlias {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RuleDocument {
     pub app: Option<String>,
@@ -457,7 +462,7 @@ pub struct RuleDocument {
     pub action: ActionDocument,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionDocument {
     Text {
@@ -502,7 +507,11 @@ pub enum ActionDocument {
 }
 
 impl RuleDocument {
-    fn input(&self, field: &str) -> Result<(KeyCode, Option<InputPattern>), ConfigError> {
+    fn input(
+        &self,
+        field: &str,
+        at: &mut Location,
+    ) -> Result<(KeyCode, Option<InputPattern>), ConfigError> {
         let (kind, raw, default_ms) = match (self.from, &self.chord, &self.sequence) {
             (Some(key), None, None) if self.timeout_ms.is_none() => {
                 return Ok((valid_key_code("from", key)?, None));
@@ -524,6 +533,7 @@ impl RuleDocument {
             .ok_or_else(|| ConfigError::Engine(format!("{field}: empty input")))?;
         let ms = self.timeout_ms.unwrap_or(default_ms);
         if !(1..=5000).contains(&ms) {
+            at.field = "timeout_ms";
             return Err(ConfigError::Engine(format!(
                 "{field}: timeout_ms must be 1..=5000"
             )));
@@ -619,24 +629,32 @@ impl ConfigDocument {
     }
 
     pub fn compile(self) -> Result<CompiledConfig, ConfigError> {
+        self.compile_at(&mut Location::default())
+    }
+
+    fn compile_at(self, at: &mut Location) -> Result<CompiledConfig, ConfigError> {
+        at.field = "schema_version";
         if self.schema_version != CURRENT_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedSchemaVersion(self.schema_version));
         }
+        at.field = "profile";
         if self.profile.trim().is_empty() {
             return Err(ConfigError::EmptyProfile);
         }
         for (name, alias) in &self.apps {
+            at.named("apps", name);
             alias.validate(name)?;
         }
-        let outputs = Arc::new(self.outputs()?);
+        let outputs = Arc::new(self.outputs(at)?);
         // 两端共同校验，包括仅在另一平台展开后出现的冲突。
-        let macos = self.build(Platform::MacOs)?;
-        let windows = self.build(Platform::Windows)?;
+        let macos = self.build(Platform::MacOs, at)?;
+        let windows = self.build(Platform::Windows, at)?;
         let engine = match Platform::current() {
             Platform::Windows => windows,
             Platform::MacOs => macos,
         };
         Ok(CompiledConfig {
+            source: None,
             schema_version: self.schema_version,
             outputs,
             profile: self.profile,
@@ -644,9 +662,10 @@ impl ConfigDocument {
         })
     }
 
-    fn build(&self, platform: Platform) -> Result<Engine, ConfigError> {
+    fn build(&self, platform: Platform, at: &mut Location) -> Result<Engine, ConfigError> {
         let mut rules = Vec::with_capacity(self.rules.len());
         for (index, rule) in self.rules.iter().enumerate() {
+            at.rule(index, "app");
             let alias = rule
                 .app
                 .as_ref()
@@ -678,8 +697,16 @@ impl ConfigDocument {
                 _ => platform,
             };
             let field = format!("rule {}", index + 1);
+            at.field = "modifiers";
             let modifiers = resolver.resolve(&rule.modifiers, &field)?;
-            let (from, pattern) = rule.input(&field)?;
+            at.field = if rule.chord.is_some() {
+                "chord"
+            } else if rule.sequence.is_some() {
+                "sequence"
+            } else {
+                "from"
+            };
+            let (from, pattern) = rule.input(&field, at)?;
             if matches!(
                 rule.action,
                 ActionDocument::Text { .. } | ActionDocument::Command { .. }
@@ -690,6 +717,7 @@ impl ConfigDocument {
                     "{field}: invalid extended action input"
                 )));
             }
+            at.field = "action";
             let action = match rule.action {
                 ActionDocument::Text { .. } => MappingAction::Text,
                 ActionDocument::Command { .. } => MappingAction::Command,
@@ -750,13 +778,49 @@ impl ConfigDocument {
                 pattern,
             ));
         }
-        Engine::from_inputs(rules)
-            .map_err(|error| ConfigError::Engine(format!("{}: {error:?}", platform.name())))
+        // 引擎按顺序消费规则。跨规则层校验在迭代结束后执行，不能归因于最后一条。
+        let mut inputs = rules.into_iter();
+        Engine::from_inputs(&mut inputs).map_err(|error| {
+            use keybridge_engine::MappingError::*;
+            let index = self.rules.len().saturating_sub(inputs.len() + 1);
+            match error {
+                UnreachableLayer(_) | InvalidLayer(1..) | LayerControlConflict(_) => {
+                    *at = Location {
+                        field: "rules",
+                        ..Default::default()
+                    };
+                }
+                InvalidLayer(0) => at.rule(
+                    index,
+                    if self.rules[index].layer == Some(0) {
+                        "layer"
+                    } else {
+                        "action.target"
+                    },
+                ),
+                IdentityMapping(_) | InvalidShortcut(_) | ZeroTapHoldTimeout(_) => {
+                    at.rule(index, "action")
+                }
+                _ => at.rule(
+                    index,
+                    if self.rules[index].chord.is_some() {
+                        "chord"
+                    } else if self.rules[index].sequence.is_some() {
+                        "sequence"
+                    } else {
+                        "from"
+                    },
+                ),
+            }
+            ConfigError::Engine(format!("{}: {error:?}", platform.name()))
+        })
     }
 }
 
 pub fn compile_toml(toml_source: &str) -> Result<CompiledConfig, ConfigError> {
-    ConfigDocument::parse(toml_source)?.compile()
+    let mut config = ConfigDocument::parse(toml_source)?.compile()?;
+    config.source = Some(Arc::from(toml_source));
+    Ok(config)
 }
 
 fn valid_key_code(field: &'static str, value: u16) -> Result<KeyCode, ConfigError> {
@@ -1042,7 +1106,7 @@ action = { type = "shortcut", to = 5, modifiers = ["Shift", "Primary"] }
         for (platform, primary, other) in
             [(Platform::MacOs, 227, 224), (Platform::Windows, 224, 227)]
         {
-            let mut engine = doc.build(platform).unwrap();
+            let mut engine = doc.build(platform, &mut Default::default()).unwrap();
             let event = |code| InputEvent {
                 device: DeviceId(0),
                 input: InputCode::Key(KeyCode(code)),
@@ -1055,7 +1119,7 @@ action = { type = "shortcut", to = 5, modifiers = ["Shift", "Primary"] }
                 result.outputs.iter().map(|o| o.key.0).collect::<Vec<_>>(),
                 [225, 5]
             );
-            let mut engine = doc.build(platform).unwrap();
+            let mut engine = doc.build(platform, &mut Default::default()).unwrap();
             engine.process(event(other)).unwrap();
             assert_eq!(
                 engine.process(event(4)).unwrap().original,
@@ -1064,7 +1128,7 @@ action = { type = "shortcut", to = 5, modifiers = ["Shift", "Primary"] }
             let mut engine =
                 ConfigDocument::parse(&SOURCE.replace("modifiers = [\"Primary\"]", ""))
                     .unwrap()
-                    .build(platform)
+                    .build(platform, &mut Default::default())
                     .unwrap();
             let result = engine.process(event(4)).unwrap();
             assert_eq!(result.outputs.len(), 3);

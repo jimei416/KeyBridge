@@ -1,14 +1,14 @@
 //! 平台命令以名称引用。解析时只校验，不启动进程，也不把正文交给规则索引。
 use super::*;
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CommandTargets {
     pub macos: Option<Program>,
     pub windows: Option<Program>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub program: String,
@@ -103,12 +103,17 @@ impl Program {
 }
 
 impl ConfigDocument {
-    pub(super) fn outputs(&self) -> Result<BTreeMap<usize, OutputAction>, ConfigError> {
+    pub(super) fn outputs(
+        &self,
+        at: &mut Location,
+    ) -> Result<BTreeMap<usize, OutputAction>, ConfigError> {
         for (name, targets) in &self.commands {
+            at.named("commands", name);
             targets.validate(name)?;
         }
         let mut outputs = BTreeMap::new();
         for (i, rule) in self.rules.iter().enumerate() {
+            at.rule(i, "action");
             let number = i + 1;
             let alias = rule.app.as_ref().and_then(|name| self.apps.get(name));
             let applies = |platform| {
@@ -119,6 +124,7 @@ impl ConfigDocument {
             };
             let action = match &rule.action {
                 ActionDocument::Text { text } => {
+                    at.field = "action.text";
                     if text.is_empty() || text.contains('\0') || text.encode_utf16().count() > 1024
                     {
                         return Err(ConfigError::Engine(format!(
@@ -128,6 +134,7 @@ impl ConfigDocument {
                     OutputAction::Text(text.clone())
                 }
                 ActionDocument::Command { name } => {
+                    at.field = "action.name";
                     let targets = self.commands.get(name).ok_or_else(|| {
                         ConfigError::Engine(format!("rule {number}: undefined command"))
                     })?;
