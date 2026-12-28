@@ -8,6 +8,7 @@ members = [
     "crates/keybridge-daemon",
     "crates/keybridge-macos",
     "crates/keybridge-windows",
+    "apps/keybridge-ui/src-tauri",
 ]
 
 [workspace.package]
