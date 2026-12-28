@@ -34,6 +34,7 @@ pub enum MacBackendError {
     UnsupportedPlatform,
     PermissionDenied(MacPermissionStatus),
     TapUnavailable,
+    ReleaseFailed,
     RecoveryExhausted,
     BackendFailed,
     ThreadFailed,
@@ -211,11 +212,6 @@ mod platform {
             self.processed_events.fetch_add(1, Ordering::Relaxed);
             self.last_valid_event_ns
                 .store(timestamp_ns, Ordering::Relaxed);
-            self.emergency_paused
-                .store(emergency_paused, Ordering::Release);
-        }
-
-        fn set_emergency_paused(&self, emergency_paused: bool) {
             self.emergency_paused
                 .store(emergency_paused, Ordering::Release);
         }
@@ -1000,13 +996,15 @@ mod platform {
             CFRunLoop::run_current();
         }
 
-        let _ = release_engine_outputs(
+        if !release_engine_outputs(
             &context.engine,
             &context.output_tracker,
             &context.source,
             null_mut(),
             true,
-        );
+        ) {
+            exit_result = Err(MacBackendError::ReleaseFailed);
+        }
         drop(active_tap);
         if let (Some(token), Some(notifier)) =
             (context.pending_sleep_ack.take(), power_notifier.as_ref())
@@ -1300,7 +1298,7 @@ mod platform {
                     null_mut(),
                     true,
                 );
-                context.health.set_emergency_paused(false);
+                // release_all 不会恢复已暂停的引擎，健康状态也必须保留紧急暂停。
                 context.push_event(PendingEvent::WillSleep {
                     notification_id,
                     release_ok,

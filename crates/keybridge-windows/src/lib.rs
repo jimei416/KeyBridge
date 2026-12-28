@@ -35,6 +35,7 @@ use keybridge_model::KeyCode;
 pub enum WindowsBackendError {
     UnsupportedPlatform,
     HookUnavailable,
+    ReleaseFailed,
     MessageLoopFailed,
 }
 
@@ -45,7 +46,11 @@ mod platform {
         cell::RefCell,
         mem::size_of,
         ptr::null_mut,
-        sync::mpsc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread::{self, JoinHandle},
         time::Instant,
     };
@@ -75,6 +80,7 @@ mod platform {
     const DEVICE_ID: DeviceId = DeviceId(0);
     const INJECTED_EVENT_TAG: usize = 0x4B_4252_4944_4745;
     struct HookState {
+        paused: Arc<AtomicBool>,
         engine: Engine,
         device: DeviceId,
         origin: Instant,
@@ -105,15 +111,18 @@ mod platform {
         /// Shutdown posts WM_QUIT to the hook thread, which wakes GetMessageW.
         /// This avoids polling an atomic stop flag while the backend is idle.
         pub fn spawn(self) -> Result<WindowsKeyboardThread, WindowsBackendError> {
+            let paused = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&paused);
             let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
             let thread = thread::Builder::new()
                 .name("keybridge-win-keyboard-hook".to_owned())
-                .spawn(move || run_hook_thread(self, ready_sender))
+                .spawn(move || run_hook_thread(self, ready_sender, flag))
                 .map_err(|_| WindowsBackendError::MessageLoopFailed)?;
             let thread_id = ready_receiver
                 .recv()
                 .map_err(|_| WindowsBackendError::MessageLoopFailed)??;
             Ok(WindowsKeyboardThread {
+                paused,
                 thread_id,
                 thread: Some(thread),
             })
@@ -121,11 +130,17 @@ mod platform {
     }
 
     pub struct WindowsKeyboardThread {
+        paused: Arc<AtomicBool>,
         thread_id: u32,
         thread: Option<JoinHandle<Result<(), WindowsBackendError>>>,
     }
 
     impl WindowsKeyboardThread {
+        /// 仅表示引擎触发了紧急暂停。线程存活无法验证 Hook 是否仍在接收事件。
+        pub fn emergency_paused(&self) -> bool {
+            self.paused.load(Ordering::Acquire)
+        }
+
         pub fn is_finished(&self) -> bool {
             self.thread.as_ref().is_none_or(JoinHandle::is_finished)
         }
@@ -162,6 +177,7 @@ mod platform {
     fn run_hook_thread(
         mut backend: WindowsKeyboardBackend,
         ready_sender: mpsc::SyncSender<Result<u32, WindowsBackendError>>,
+        paused: Arc<AtomicBool>,
     ) -> Result<(), WindowsBackendError> {
         // 独立线程处理窗口切换和进程查询，键盘 Hook 仅读原子快照。
         let _observer = backend.engine.bind_foreground().and_then(|publisher| {
@@ -193,6 +209,7 @@ mod platform {
         output_tracker.seed(keys);
         HOOK_STATE.with(|state| {
             *state.borrow_mut() = Some(HookState {
+                paused,
                 engine: backend.engine,
                 device: backend.device,
                 origin: Instant::now(),
@@ -286,7 +303,9 @@ mod platform {
         unsafe { UnhookWindowsHookEx(hook) };
         let state = HOOK_STATE.with(|state| state.borrow_mut().take());
         if let Some(mut state) = state {
-            release_engine_outputs(&mut state.engine, &mut state.output_tracker);
+            if !release_engine_outputs(&mut state.engine, &mut state.output_tracker) {
+                return Err(WindowsBackendError::ReleaseFailed);
+            }
         }
         loop_result
     }
@@ -340,6 +359,9 @@ mod platform {
                     return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
                 }
             };
+            if hook_state.engine.is_paused() {
+                hook_state.paused.store(true, Ordering::Release);
+            }
             let disposition = result.original;
 
             if !send_outputs(
@@ -452,14 +474,14 @@ mod platform {
         true
     }
 
-    fn release_engine_outputs(engine: &mut Engine, tracker: &mut super::OutputTracker) {
+    fn release_engine_outputs(engine: &mut Engine, tracker: &mut super::OutputTracker) -> bool {
         engine.release_all();
-        let _ = tracker.release_all(|event, _| {
+        tracker.release_all(|event, _| {
             let Some(input) = keyboard_input(event) else {
                 return false;
             };
             unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
-        });
+        })
     }
 
     fn unicode_input(unit: u16, up: bool) -> INPUT {
