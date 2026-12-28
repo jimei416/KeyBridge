@@ -3,14 +3,17 @@
   import AppsCommandsView from "./components/AppsCommandsView.svelte";
   import Icon, { type IconName } from "./components/Icon.svelte";
   import OverviewView from "./components/OverviewView.svelte";
+  import PermissionGuideModal from "./components/PermissionGuideModal.svelte";
   import PreviewView from "./components/PreviewView.svelte";
   import RulesView from "./components/RulesView.svelte";
+  import SettingsView from "./components/SettingsView.svelte";
   import SourceView from "./components/SourceView.svelte";
   import {
     describeCapture,
     shortRevision,
     shouldUseResumeAction,
   } from "./lib/format";
+  import { assessPermissions } from "./lib/permissions";
   import { prefs } from "./lib/prefs.svelte";
   import { store, type NavTab } from "./lib/store.svelte";
 
@@ -29,6 +32,13 @@
     store.status
       ? shouldUseResumeAction(store.status.paused, store.status.capture)
       : false,
+  );
+  const permAssessment = $derived(
+    assessPermissions(
+      store.capabilities?.platform,
+      store.permissions,
+      store.status?.capture,
+    ),
   );
 
   async function selectTab(tab: NavTab) {
@@ -99,6 +109,17 @@
     </nav>
 
     <div class="sidebar-bottom">
+      <button
+        class={["nav-item", { active: store.activeTab === "settings" }]}
+        onclick={() => selectTab("settings")}
+      >
+        <Icon name="settings" size={16} />
+        <span class="nav-item-text">设置</span>
+        {#if permAssessment.needsAttention}
+          <span class="nav-dot dot-danger" title="检测到系统权限缺失或后端异常"></span>
+        {/if}
+      </button>
+
       <div class="sidebar-foot">
         <div class="conn-indicator">
           <span class={["dot", store.connected ? "dot-ok" : "dot-danger"]}></span>
@@ -204,9 +225,13 @@
         <AppsCommandsView />
       {:else if store.activeTab === "source"}
         <SourceView />
-      {:else}
+      {:else if store.activeTab === "preview"}
         <PreviewView />
+      {:else}
+        <SettingsView />
       {/if}
     </main>
   </div>
 </div>
+
+<PermissionGuideModal />

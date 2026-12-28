@@ -10,6 +10,7 @@
     shouldUseResumeAction,
   } from "../lib/format";
   import { store } from "../lib/store.svelte";
+  import Icon from "./Icon.svelte";
 
   const captureInfo = $derived(
     store.status ? describeCapture(store.status.capture) : null,
@@ -228,6 +229,38 @@
             <p>
               请打开「系统设置 → 隐私与安全性」，为实际启动 <code>keybridge-daemon</code> 的应用或终端身份开启「输入监控」及「辅助功能」（部分系统版本显示为「设备控制和数据访问」），完成后点击上方「重新检测」并恢复映射。
             </p>
+            <div class="banner-actions" style="margin-top: 10px;">
+              <button
+                class="btn btn-sm btn-primary"
+                onclick={() => store.requestPermissionSettings("listen")}
+              >
+                <Icon name="external" size={13} />
+                <span>打开输入监控设置</span>
+              </button>
+              <button
+                class="btn btn-sm btn-ghost"
+                onclick={() => store.requestPermissionSettings("accessibility")}
+              >
+                <Icon name="external" size={13} />
+                <span>打开辅助功能设置</span>
+              </button>
+            </div>
+          </div>
+        {:else if store.capabilities?.platform === "windows"}
+          <div class="hint-box hint-warn">
+            <strong>Windows 权限与 UIPI 说明</strong>
+            <p>
+              普通桌面应用无需额外隐私开关；管理员权限窗口受 UIPI 限制。
+            </p>
+            <div class="banner-actions" style="margin-top: 8px;">
+              <button
+                class="btn btn-sm btn-primary"
+                onclick={() => store.openPermissionGuide()}
+              >
+                <Icon name="shield" size={13} />
+                <span>查看权限引导</span>
+              </button>
+            </div>
           </div>
         {:else}
           <p class="footnote">

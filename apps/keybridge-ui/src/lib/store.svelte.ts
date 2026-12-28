@@ -10,6 +10,7 @@ import {
   normalizeUiError,
   onConnectionEvent,
   onDaemonEvent,
+  openPermissionSettings,
   parseConfigDocument,
   pauseDaemon,
   reconnectEvents,
@@ -25,11 +26,12 @@ import type {
   DaemonEvent,
   Diagnostic,
   Permissions,
+  PermissionTarget,
   Status,
   UiError,
 } from "./types";
 
-export type NavTab = "overview" | "rules" | "apps" | "source" | "preview";
+export type NavTab = "overview" | "rules" | "apps" | "source" | "preview" | "settings";
 
 function nowTime(): string {
   return new Date().toLocaleTimeString("zh-CN", { hour12: false });
@@ -66,6 +68,8 @@ class KeyBridgeStore {
   togglingPause = $state(false);
   conflictDetected = $state(false);
   applyNotice = $state<{ tone: "ok" | "warn" | "danger"; text: string } | null>(null);
+  permissionGuideOpen = $state(false);
+  permissionGuideReason = $state<string | null>(null);
 
   // 离散状态事件流（不含逐键或配置正文）
   activities = $state<ActivityEntry[]>([]);
@@ -405,6 +409,41 @@ class KeyBridgeStore {
       text: "已将磁盘版本载入草稿区，请检查并校验后再保存应用。",
     };
     await this.syncDocumentFromSource();
+  }
+
+  openPermissionGuide(reason: string | null = null) {
+    this.permissionGuideReason = reason;
+    this.permissionGuideOpen = true;
+  }
+
+  closePermissionGuide() {
+    this.permissionGuideOpen = false;
+    this.permissionGuideReason = null;
+  }
+
+  async requestPermissionSettings(target: PermissionTarget) {
+    const platform = this.capabilities?.platform ?? "macos";
+    if (platform === "windows" || !this.tauriAvailable) {
+      this.openPermissionGuide(
+        platform === "windows"
+          ? "Windows 无单独系统输入监控开关，请按以下指引检查权限与 UIPI 限制。"
+          : "当前未处于 Tauri 桌面环境，无法直接拉起系统设置，请参考以下指引。",
+      );
+      return;
+    }
+
+    try {
+      const outcome = await openPermissionSettings(target);
+      if (outcome.opened) {
+        this.applyNotice = { tone: "ok", text: outcome.message };
+        this.pushActivity("info", `已打开系统权限设置（${target}）`);
+      } else {
+        this.openPermissionGuide(outcome.message);
+      }
+    } catch (err) {
+      const uiErr = normalizeUiError(err);
+      this.openPermissionGuide(uiErr.message);
+    }
   }
 }
 
