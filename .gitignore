@@ -6,7 +6,7 @@
 node_modules/
 dist/
 .tauri/
-src-tauri/gen/
+**/src-tauri/gen/
 
 # Local environment and generated files
 .env
