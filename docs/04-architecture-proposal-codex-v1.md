@@ -256,10 +256,10 @@ v1 配置包含按钮选择、死区像素、方向反转、灵敏度、启动�
 
 `apps/keybridge-ui` 已实现 Tauri v2 + TypeScript + Svelte 5 配置窗口（托盘与开机自启尚未实现）。窗口关闭即退出前端进程，不保留后台 WebView。配置端先订阅 `SubscribeEvents` 离散状态事件，再调用 `GetStatus`、`GetCapabilities`、`GetPermissions` 和 `GetConfig` 读取快照；断线重连或收到 `Dropped` 后自动重读快照，并在存在未保存草稿时保留用户草稿不静默覆盖。
 
-- Rust 侧（`apps/keybridge-ui/src-tauri`）封装 `keybridge-ipc` 异步调用、有界退避重连订阅，以及基于 `keybridge-config` 的纯内存 `validate_toml` / `ConfigDocument::edit_toml` 双向编辑命令；支持通过 `KEYBRIDGE_IPC_ENDPOINT` 指定本机端点。
-- 前端包含 5 个视图：概览与控制（服务/捕获/电源/设备/监听健康、权限预检、平台能力矩阵、一键暂停/恢复或失败重试、离散事件流）、规则配置（交互式 ANSI 虚拟键盘、物理按键/组合键录制、全部 schema v1 规则卡片编辑）、应用与命令管理（`[apps]` / `[commands]`）、TOML 源码视图（带行号、错误行高亮定位、版本冲突/磁盘分离双栏对照与显式解决动作）以及基础层规则预览（`PreviewRule`，支持切换服务快照或未保存草稿）。
+- Rust 侧（`apps/keybridge-ui/src-tauri`）封装 `keybridge-ipc` 异步调用、有界退避重连订阅、基于 `keybridge-config` 的纯内存 `validate_toml` / `ConfigDocument::edit_toml` 双向编辑命令，以及固定白名单系统隐私设置跳转命令 `open_permission_settings`（macOS 通过 `/usr/bin/open` 打开官方 `Privacy_ListenEvent` / `Privacy_Accessibility` URL，Windows 返回引导标志交由前端弹窗提示）；支持通过 `KEYBRIDGE_IPC_ENDPOINT` 指定本机端点。
+- 前端支持正常（亮色）/ 暗色 / 跟随系统三种外观模式（首屏同步应用无闪烁），包含主视图与左下角独立设置中心：概览与控制（服务/捕获/电源/设备/监听健康、权限预检与快捷引导、平台能力矩阵、一键暂停/恢复或失败重试、离散事件流）、规则配置（顶部实时权限缺失横幅与一键跳转/引导弹窗、支持 60% / TKL / 全尺寸含小键盘配列且按 macOS/Windows 区分底行修饰键的虚拟键盘、物理按键/组合键录制、全部 schema v1 规则卡片编辑）、应用与命令管理（`[apps]` / `[commands]`）、TOML 源码视图（带行号、错误行高亮定位、版本冲突/磁盘分离双栏对照与显式解决动作）、基础层规则预览（`PreviewRule`，支持切换服务快照或未保存草稿）以及左下角设置中心（外观与交互、应用配置、权限与诊断）。
 - 卡片模式与源码视图共用同一份草稿源码；源码存在语法或结构错误时禁止静默切回卡片覆盖。当前鼠标配置 UI 随阶段 3 后端暂未实现，界面依据 `GetCapabilities` 如实标注。
-- 本机 macOS 已通过前端 Vitest（13 项）、`svelte-check`、`vite build`、Rust 桥接单测（含本地 IPC 往返与注释保留无损编辑）及 `keybridge-ui` 二进制编译。交互式窗口实机体验、Windows 原生 Tauri 构建与打包签名仍待验收。
+- 本机 macOS 已通过前端 Vitest（18 项）、`svelte-check`（0 错误 0 警告）、`vite build`、Rust 全工作区单测（127 项，含本地 IPC 往返、注释保留无损编辑与隐私设置白名单 URL 映射）及 `keybridge-ui` 二进制编译。Windows 原生 Tauri 构建、Windows 实机弹窗交互与 macOS 正式打包签名仍待验收。
 
 ### 7.2 事件监视器
 
