@@ -13,15 +13,32 @@
     switchRuleInputMode,
     type InputMode,
   } from "../lib/ruleHelpers";
+  import { assessPermissions } from "../lib/permissions";
   import { prefs } from "../lib/prefs.svelte";
   import { store } from "../lib/store.svelte";
   import type { ActionDocument, ConfigDocument, RuleDocument } from "../lib/types";
+  import Icon from "./Icon.svelte";
   import KeyRecorderButton from "./KeyRecorderButton.svelte";
   import KeySelect from "./KeySelect.svelte";
   import ModifierChips from "./ModifierChips.svelte";
   import VirtualKeyboard from "./VirtualKeyboard.svelte";
 
   const platform = $derived(store.capabilities?.platform ?? "macos");
+  const permAssessment = $derived(
+    assessPermissions(
+      store.capabilities?.platform,
+      store.permissions,
+      store.status?.capture,
+    ),
+  );
+  const missingListen = $derived(
+    permAssessment.missingItems.some((item) => item.key === "listen"),
+  );
+  const missingAccessibility = $derived(
+    permAssessment.missingItems.some(
+      (item) => item.key === "accessibility" || item.key === "post",
+    ),
+  );
   const doc = $derived(store.draftDocument);
   const appNames = $derived(doc ? Object.keys(doc.apps).sort() : []);
   const commandNames = $derived(doc ? Object.keys(doc.commands).sort() : []);
@@ -332,6 +349,15 @@
       </p>
     </div>
     <div class="head-actions">
+      {#if permAssessment.isWindows}
+        <button
+          class="btn btn-ghost"
+          onclick={() => store.openPermissionGuide()}
+        >
+          <Icon name="shield" size={14} />
+          <span>权限引导</span>
+        </button>
+      {/if}
       <button
         class="btn btn-ghost"
         onclick={() => prefs.setShowVirtualKeyboard(!prefs.showVirtualKeyboard)}
@@ -344,10 +370,72 @@
         onclick={() => addRule()}
         disabled={!doc}
       >
-        + 新建规则
+        <Icon name="plus" size={14} />
+        <span>新建规则</span>
       </button>
     </div>
   </header>
+
+  {#if store.connected && permAssessment.needsAttention}
+    <div class="banner banner-warn perm-banner">
+      <div class="perm-banner-info">
+        <div class="perm-banner-title">
+          <Icon name="alert" size={16} />
+          <strong>
+            {permAssessment.isWindows
+              ? "Windows 输入捕获不可用，请检查权限环境"
+              : "检测到系统输入权限缺失，规则暂无法生效"}
+          </strong>
+        </div>
+        <p class="banner-desc">{permAssessment.summary}</p>
+        {#if permAssessment.missingItems.length > 0}
+          <div class="missing-pills">
+            {#each permAssessment.missingItems as item}
+              <span class="pill pill-danger">{item.title}</span>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+      <div class="banner-actions">
+        {#if permAssessment.isWindows}
+          <button
+            class="btn btn-sm btn-primary"
+            onclick={() => store.openPermissionGuide()}
+          >
+            <Icon name="shield" size={14} />
+            <span>打开权限引导</span>
+          </button>
+        {:else}
+          {#if missingListen}
+            <button
+              class="btn btn-sm btn-primary"
+              onclick={() => store.requestPermissionSettings("listen")}
+            >
+              <Icon name="external" size={13} />
+              <span>前往输入监控设置</span>
+            </button>
+          {/if}
+          {#if missingAccessibility || !missingListen}
+            <button
+              class="btn btn-sm {missingListen ? 'btn-ghost' : 'btn-primary'}"
+              onclick={() => store.requestPermissionSettings("accessibility")}
+            >
+              <Icon name="external" size={13} />
+              <span>前往辅助功能设置</span>
+            </button>
+          {/if}
+          <button
+            class="btn btn-sm btn-ghost"
+            onclick={() => store.refreshPermissions()}
+          >
+            <Icon name="refresh" size={13} />
+            <span>重新检测</span>
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
 
   {#if !doc}
     <div class="banner banner-warn">
@@ -1164,6 +1252,32 @@
 <style>
   .toolbar {
     padding: 12px 16px;
+  }
+
+  .perm-banner {
+    align-items: flex-start;
+  }
+
+  .perm-banner-info {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1;
+    min-width: 260px;
+  }
+
+  .perm-banner-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--warn);
+  }
+
+  .missing-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
   }
 
   .toolbar-row {
