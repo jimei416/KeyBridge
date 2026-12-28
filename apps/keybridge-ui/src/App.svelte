@@ -5,7 +5,11 @@
   import PreviewView from "./components/PreviewView.svelte";
   import RulesView from "./components/RulesView.svelte";
   import SourceView from "./components/SourceView.svelte";
-  import { describeCapture, shortRevision } from "./lib/format";
+  import {
+    describeCapture,
+    shortRevision,
+    shouldUseResumeAction,
+  } from "./lib/format";
   import { store, type NavTab } from "./lib/store.svelte";
 
   const navItems: { id: NavTab; label: string; hint: string }[] = [
@@ -18,6 +22,11 @@
 
   const captureBadge = $derived(
     store.status ? describeCapture(store.status.capture) : null,
+  );
+  const useResumeBtn = $derived(
+    store.status
+      ? shouldUseResumeAction(store.status.paused, store.status.capture)
+      : false,
   );
 
   async function selectTab(tab: NavTab) {
@@ -107,11 +116,15 @@
       <div class="topbar-right">
         {#if store.status}
           <button
-            class="btn btn-sm {store.status.paused ? 'btn-success' : 'btn-warn'}"
+            class="btn btn-sm {useResumeBtn ? 'btn-success' : 'btn-warn'}"
             onclick={() => store.togglePause()}
             disabled={!store.canPauseOrResume}
           >
-            {store.status.paused ? "恢复映射" : "暂停映射"}
+            {store.status.paused
+              ? "恢复映射"
+              : useResumeBtn
+                ? "重试启动"
+                : "暂停映射"}
           </button>
         {/if}
 

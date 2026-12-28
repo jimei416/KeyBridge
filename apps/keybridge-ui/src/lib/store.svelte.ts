@@ -16,7 +16,7 @@ import {
   resumeDaemon,
   validateConfig,
 } from "./api";
-import { shortRevision } from "./format";
+import { shortRevision, shouldUseResumeAction } from "./format";
 import type {
   ActivityEntry,
   Capabilities,
@@ -262,12 +262,18 @@ class KeyBridgeStore {
     this.togglingPause = true;
     this.lastError = null;
     try {
-      const next = this.status.paused ? await resumeDaemon() : await pauseDaemon();
+      const useResume = shouldUseResumeAction(
+        this.status.paused,
+        this.status.capture,
+      );
+      const next = useResume ? await resumeDaemon() : await pauseDaemon();
       this.status = next;
       this.lastSyncedAt = nowTime();
       this.pushActivity(
         next.paused ? "warn" : "success",
-        next.paused ? "已暂停输入映射（所有按键原样透传）" : `已请求恢复映射（当前状态：${next.capture}）`,
+        next.paused
+          ? "已暂停输入映射（所有按键原样透传）"
+          : `已请求恢复映射（当前状态：${next.capture}）`,
       );
     } catch (err) {
       const uiErr = normalizeUiError(err);

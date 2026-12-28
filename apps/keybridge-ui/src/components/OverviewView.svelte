@@ -7,6 +7,7 @@
     formatPlatformName,
     hasMissingPermission,
     shortRevision,
+    shouldUseResumeAction,
   } from "../lib/format";
   import { store } from "../lib/store.svelte";
 
@@ -20,6 +21,11 @@
     describeReloadError(store.status?.reload_error ?? null),
   );
   const missingPerm = $derived(hasMissingPermission(store.permissions));
+  const useResumeBtn = $derived(
+    store.status
+      ? shouldUseResumeAction(store.status.paused, store.status.capture)
+      : false,
+  );
   const listenPerm = $derived(
     store.permissions ? describePermission(store.permissions.listen) : null,
   );
@@ -164,7 +170,7 @@
         <div class="stat-label">映射控制</div>
         <div class="stat-control-row">
           <button
-            class="btn {store.status.paused ? 'btn-success' : 'btn-warn'}"
+            class="btn {useResumeBtn ? 'btn-success' : 'btn-warn'}"
             onclick={() => store.togglePause()}
             disabled={!store.canPauseOrResume}
           >
@@ -172,6 +178,8 @@
               处理中...
             {:else if store.status.paused}
               恢复映射
+            {:else if useResumeBtn}
+              重试启动后端
             {:else}
               暂停映射
             {/if}
