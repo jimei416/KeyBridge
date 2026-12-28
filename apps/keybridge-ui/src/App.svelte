@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
+  import AppsCommandsView from "./components/AppsCommandsView.svelte";
   import OverviewView from "./components/OverviewView.svelte";
+  import PreviewView from "./components/PreviewView.svelte";
+  import RulesView from "./components/RulesView.svelte";
+  import SourceView from "./components/SourceView.svelte";
   import { describeCapture, shortRevision } from "./lib/format";
   import { store, type NavTab } from "./lib/store.svelte";
 
@@ -142,13 +146,14 @@
     <main class="content">
       {#if store.activeTab === "overview"}
         <OverviewView />
+      {:else if store.activeTab === "rules"}
+        <RulesView />
+      {:else if store.activeTab === "apps"}
+        <AppsCommandsView />
+      {:else if store.activeTab === "source"}
+        <SourceView />
       {:else}
-        <div class="page">
-          <div class="card">
-            <h3>{navItems.find((i) => i.id === store.activeTab)?.label}</h3>
-            <p class="muted">正在建设此视图模块...</p>
-          </div>
-        </div>
+        <PreviewView />
       {/if}
     </main>
   </div>
