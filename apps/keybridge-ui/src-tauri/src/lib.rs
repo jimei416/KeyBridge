@@ -5,7 +5,7 @@ mod events;
 
 use bridge::{
     ApplyOutcome, ConfigPayload, DaemonSnapshot, DocumentEditOutcome, DocumentParseOutcome,
-    UiError, ValidateOutcome,
+    OpenSettingsOutcome, PermissionTarget, UiError, ValidateOutcome,
 };
 use keybridge_config::ConfigDocument;
 use keybridge_ipc::{Capabilities, Permissions, Preview, Status};
@@ -95,6 +95,11 @@ fn apply_document_edit(
 }
 
 #[tauri::command]
+fn open_permission_settings(target: PermissionTarget) -> OpenSettingsOutcome {
+    bridge::open_permission_settings(target)
+}
+
+#[tauri::command]
 fn reconnect_events(state: State<'_, AppState>) {
     state.reconnect.notify_one();
 }
@@ -129,6 +134,7 @@ pub fn run() {
             preview_rule,
             parse_config_document,
             apply_document_edit,
+            open_permission_settings,
             reconnect_events,
         ])
         .run(tauri::generate_context!())

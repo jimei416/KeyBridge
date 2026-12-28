@@ -172,6 +172,102 @@ pub struct DocumentParseOutcome {
     pub diagnostic: Option<Diagnostic>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionTarget {
+    Listen,
+    Accessibility,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenSettingsOutcome {
+    pub opened: bool,
+    pub requires_manual_guide: bool,
+    pub platform: String,
+    pub target: String,
+    pub message: String,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_privacy_url(target: PermissionTarget) -> &'static str {
+    match target {
+        PermissionTarget::Listen => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        }
+        PermissionTarget::Accessibility => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+    }
+}
+
+/// 打开系统隐私设置页（macOS）或返回人工引导标记（Windows 等平台）。
+/// 仅使用编译期固定白名单 URL 与绝对路径 `/usr/bin/open`，不拼接 shell 命令。
+pub fn open_permission_settings(target: PermissionTarget) -> OpenSettingsOutcome {
+    let target_name = match target {
+        PermissionTarget::Listen => "listen",
+        PermissionTarget::Accessibility => "accessibility",
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let url = macos_privacy_url(target);
+        match std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            Ok(status) if status.success() => OpenSettingsOutcome {
+                opened: true,
+                requires_manual_guide: false,
+                platform: "macos".into(),
+                target: target_name.into(),
+                message: "已打开系统设置对应隐私页面，请授权后重启后台服务或点击重新检测。".into(),
+            },
+            Ok(status) => OpenSettingsOutcome {
+                opened: false,
+                requires_manual_guide: true,
+                platform: "macos".into(),
+                target: target_name.into(),
+                message: format!(
+                    "无法自动打开系统设置（退出码 {:?}），请手动前往「系统设置 → 隐私与安全性」。",
+                    status.code()
+                ),
+            },
+            Err(err) => OpenSettingsOutcome {
+                opened: false,
+                requires_manual_guide: true,
+                platform: "macos".into(),
+                target: target_name.into(),
+                message: format!("无法启动系统设置跳转（{err}），请按下方步骤手动授权。"),
+            },
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        OpenSettingsOutcome {
+            opened: false,
+            requires_manual_guide: true,
+            platform: "windows".into(),
+            target: target_name.into(),
+            message: "Windows 无单独输入监控开关，请按弹窗说明检查权限与 UIPI 限制。".into(),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        OpenSettingsOutcome {
+            opened: false,
+            requires_manual_guide: true,
+            platform: std::env::consts::OS.into(),
+            target: target_name.into(),
+            message: "当前平台不支持自动跳转系统隐私设置，请参考文档配置权限。".into(),
+        }
+    }
+}
+
 async fn request(endpoint: &str, req: Request) -> Result<Reply, UiError> {
     call(endpoint, &req).await.map_err(UiError::from_io)
 }
@@ -397,6 +493,18 @@ mod tests {
             .unwrap()
             .subsec_nanos();
         format!("{prefix}-{pid}-{nanos}")
+    }
+
+    #[test]
+    fn permission_target_maps_to_fixed_macos_privacy_urls() {
+        assert_eq!(
+            macos_privacy_url(PermissionTarget::Listen),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        );
+        assert_eq!(
+            macos_privacy_url(PermissionTarget::Accessibility),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        );
     }
 
     #[test]

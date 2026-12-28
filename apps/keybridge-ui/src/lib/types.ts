@@ -182,3 +182,13 @@ export interface ActivityEntry {
   level: "info" | "success" | "warn" | "error";
   text: string;
 }
+
+export type PermissionTarget = "listen" | "accessibility";
+
+export interface OpenSettingsOutcome {
+  opened: boolean;
+  requires_manual_guide: boolean;
+  platform: string;
+  target: string;
+  message: string;
+}

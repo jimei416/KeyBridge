@@ -10,7 +10,9 @@ import type {
   DaemonSnapshot,
   DocumentEditOutcome,
   DocumentParseOutcome,
+  OpenSettingsOutcome,
   Permissions,
+  PermissionTarget,
   PreviewResult,
   Status,
   UiError,
@@ -107,6 +109,12 @@ export async function applyDocumentEdit(
     originalSource,
     document,
   });
+}
+
+export async function openPermissionSettings(
+  target: PermissionTarget,
+): Promise<OpenSettingsOutcome> {
+  return invoke<OpenSettingsOutcome>("open_permission_settings", { target });
 }
 
 export async function reconnectEvents(): Promise<void> {
